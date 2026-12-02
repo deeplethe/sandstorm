@@ -583,6 +583,20 @@ def control_plane_delta(before: dict, mid: dict, after: dict) -> dict:
         return {}
     def counter(snap, name, **labels):
         return pick(snap.get(name, []), **labels)
+    def window_buckets(name):
+        # Bucket values are cumulative counters, so subtract the baseline
+        # before interpolating. Subtracting already computed quantiles is
+        # invalid; leaving buckets untouched measures earlier runs too.
+        if not before:
+            return []
+        previous = {tuple(sorted(labels.items())): value for labels, value in before.get(name, [])}
+        delta = []
+        for labels, value in after.get(name, []):
+            old = previous.get(tuple(sorted(labels.items())), 0)
+            if value < old:
+                return []  # The master restarted; the window is incomplete.
+            delta.append((labels, value - old))
+        return delta
     return {
         "creates_placed": counter(mid, "sandstorm_sandbox_creates_total", outcome="placed")
         - counter(before, "sandstorm_sandbox_creates_total", outcome="placed"),
@@ -590,16 +604,14 @@ def control_plane_delta(before: dict, mid: dict, after: dict) -> dict:
         - counter(before, "sandstorm_sandbox_creates_total", outcome="refused"),
         "demotions": sum(v for _, v in mid.get("sandstorm_demotions_total", []))
         - sum(v for _, v in before.get("sandstorm_demotions_total", [])),
-        # Quantiles are over the process's whole life, not the window --
-        # a counter difference is meaningful, a histogram's is not.
         "store_lock_wait_p50": histogram_quantile(
-            after.get("sandstorm_store_lock_wait_seconds_bucket", []), 0.50),
+            window_buckets("sandstorm_store_lock_wait_seconds_bucket"), 0.50),
         "store_lock_wait_p99": histogram_quantile(
-            after.get("sandstorm_store_lock_wait_seconds_bucket", []), 0.99),
+            window_buckets("sandstorm_store_lock_wait_seconds_bucket"), 0.99),
         "store_lock_held_p99": histogram_quantile(
-            after.get("sandstorm_store_lock_held_seconds_bucket", []), 0.99),
+            window_buckets("sandstorm_store_lock_held_seconds_bucket"), 0.99),
         "create_route_p99": histogram_quantile(
-            [(l, v) for l, v in after.get("sandstorm_http_request_duration_seconds_bucket", [])
+            [(l, v) for l, v in window_buckets("sandstorm_http_request_duration_seconds_bucket")
              if l.get("route") == "/v1/sandboxes" and l.get("method") == "POST"], 0.99),
     }
 
