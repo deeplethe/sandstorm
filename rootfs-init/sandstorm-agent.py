@@ -298,6 +298,9 @@ def _kill_process_group(proc: subprocess.Popen, grace: float = 2.0) -> None:
     pgid = proc.pid
 
     def _group_gone() -> bool:
+        # A terminated but unreaped leader still makes killpg(pgid, 0)
+        # succeed. Reap it before deciding whether descendants remain.
+        proc.poll()
         try:
             os.killpg(pgid, 0)
         except (ProcessLookupError, PermissionError):
@@ -312,7 +315,7 @@ def _kill_process_group(proc: subprocess.Popen, grace: float = 2.0) -> None:
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             if _group_gone():
-                break
+                return
             time.sleep(0.05)
     # Reap the leader so it doesn't linger as a zombie.
     try:
