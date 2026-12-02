@@ -147,3 +147,15 @@ with Sandbox("python", node_id="node-a", backend="gvisor", port=9000,
              volume="workspace") as sb:
     print(sb.commands.run("pwd").stdout)
 ```
+
+### Controlling lifecycle and retrying failed starts
+
+`sb.set_tier("frozen")`, `sb.set_tier("snapshot")`, and
+`sb.set_tier("detached")` request the corresponding lifecycle tier.
+`sb.touch()` marks the sandbox used and requests a return to hot. These
+operations update the desired state; the node carries out the transition
+asynchronously, and the sandbox's access token is retained.
+
+For sandboxes managed directly, use `Controller.set_sandbox_tier(id, tier)`.
+After correcting the cause of a quarantined start, call
+`Controller.retry_sandbox(id)` to clear the failure and allow another attempt.

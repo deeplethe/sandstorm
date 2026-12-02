@@ -217,6 +217,14 @@ class Sandbox:
         self.controller.kill_sandbox(self.id)
         self._killed = True
 
+    def touch(self) -> None:
+        """Mark this sandbox used and ask the node to bring it back to hot."""
+        self.info = {**self.info, **self.controller.touch_sandbox(self.id)}
+
+    def set_tier(self, tier: str) -> None:
+        """Request a lifecycle tier; the node applies it asynchronously."""
+        self.info = {**self.info, **self.controller.set_sandbox_tier(self.id, tier)}
+
     # ----- context manager ------------------------------------------------
 
     def __enter__(self) -> "Sandbox":

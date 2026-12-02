@@ -91,6 +91,15 @@ class FakeMaster:
             del self.sandboxes[sandbox_id]
             return 204, None
         if parts[2] == "touch":
+            sb["tier"] = "hot"
+            return 200, self.view(sb)
+        if parts[2] == "tier":
+            if body["tier"] not in ("hot", "frozen", "snapshot", "detached"):
+                return 400, {"error": "invalid tier"}
+            sb["tier"] = body["tier"]
+            return 200, self.view(sb)
+        if parts[2] == "retry":
+            self.error_attempts = 0
             return 200, self.view(sb)
         if parts[2] == "branch":
             return 201, {"tag": body["tag"], "from_sandbox": sandbox_id}
@@ -620,3 +629,29 @@ def test_sandbox_forwards_placement_without_losing_readiness_or_token(master, co
     }
     assert sb.info['ip'] == '10.86.0.2'
     assert sb.token == 'token-1'
+
+
+
+def test_tier_control_and_touch_preserve_the_sandbox_token(master, controller):
+    sb = Sandbox('python', controller=controller)
+    sb.set_tier('snapshot')
+    assert sb.info['tier'] == 'snapshot'
+    assert master.seen('POST', '/tier')[0][2] == {'tier': 'snapshot'}
+    sb.touch()
+    assert sb.info['tier'] == 'hot'
+    assert sb.info['token'] == sb.token
+    assert sb.commands.run('true').exit_code == 0
+
+
+def test_retry_clears_a_quarantine(master, controller):
+    created = controller.create_sandbox(template='python')
+    master.error_attempts = 5
+    assert controller.retry_sandbox(created['id'])['error_attempts'] == 0
+
+
+def test_tier_rejection_keeps_server_error(master, controller):
+    sb = Sandbox('python', controller=controller)
+    with pytest.raises(ControllerError) as error:
+        sb.set_tier('invalid')
+    assert error.value.status == 400
+    assert sb.info['tier'] == 'hot'
