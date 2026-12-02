@@ -26,11 +26,12 @@ export function Templates() {
 
   // While anything is on its way, keep looking: there is no event to wait on.
   const busy = (pulls || []).some((p) => !p.nodes.length || p.nodes.some((n) => n.state === "pulling"));
+  const shown = st.tab === "snapshots";
   useEffect(() => {
-    if (!busy || st.tab !== "snapshots") return;
+    if (!busy || !shown) return;
     const t = window.setInterval(() => void load(), 3000);
     return () => clearInterval(t);
-  }, [busy]);
+  }, [busy, shown]);
 
   const retry = async (p: PullView) => {
     setErr("");
