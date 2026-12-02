@@ -375,6 +375,16 @@ def _start_warmup() -> None:
         print(f"sandstorm: warmup signalled: {msg}", flush=True)
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Raw pipes and PTYs may accept only a prefix of a write."""
+    pending = memoryview(data)
+    while pending:
+        written = os.write(fd, pending)
+        if written <= 0:
+            raise BrokenPipeError("input write made no progress")
+        pending = pending[written:]
+
+
 def _bridge_eval(code: str) -> dict:
     """Route an `eval` action to the warmup subprocess and return the reply.
 
@@ -388,8 +398,7 @@ def _bridge_eval(code: str) -> dict:
     payload = json.dumps({"id": req_id, "code": code}).encode() + b"\n"
     with _warmup_lock:
         try:
-            _warmup_proc.stdin.write(payload)
-            _warmup_proc.stdin.flush()
+            _write_all(_warmup_proc.stdin.fileno(), payload)
             resp_line = _warmup_proc.stdout.readline()
         except (BrokenPipeError, OSError) as e:
             return {"error": f"warmup pipe: {e}", "exit_code": 1}
@@ -732,7 +741,7 @@ def handle(conn: socket.socket, addr) -> None:
                     if data is not None and isinstance(data, str):
                         try:
                             if use_pty:
-                                os.write(in_fd, data.encode("utf-8"))
+                                _write_all(in_fd, data.encode("utf-8"))
                             else:
                                 proc.stdin.write(data.encode("utf-8"))
                                 proc.stdin.flush()
