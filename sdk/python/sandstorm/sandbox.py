@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import socket
 import time
 from dataclasses import dataclass
@@ -14,6 +15,11 @@ from .controller import Controller, ControllerError
 #: The master stops retrying a sandbox that has failed to start this many
 #: times (``MAX_FAILURES`` in ``master/api.rs``), so waiting longer is futile.
 _MAX_START_FAILURES = 5
+
+
+def _validate_start_timeout(value: float) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("start_timeout must be finite and non-negative")
 
 
 @dataclass
@@ -109,6 +115,7 @@ class Sandbox:
                 "give a template or a tag, not both or neither; "
                 "SANDSTORM_TEMPLATE and SANDSTORM_TAG set the same defaults"
             )
+        _validate_start_timeout(start_timeout)
         controller = controller or Controller()
         info = controller.create_sandbox(
             template=template,
@@ -229,6 +236,7 @@ class Sandbox:
         then exits has reported an address by then, so this returns, and the
         next command fails while the node restarts it.
         """
+        _validate_start_timeout(start_timeout)
         deadline = time.monotonic() + start_timeout
         pause = 0.05
         reason = "no reason recorded"

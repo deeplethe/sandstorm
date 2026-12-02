@@ -304,3 +304,18 @@ describe("sandbox readiness deadline", () => {
     expect(onTimeout).toHaveBeenCalledWith(new Error("sandbox a did not start within 100 ms; last error: no reason recorded"));
   });
 });
+
+describe("invalid readiness budgets", () => {
+  it.each([NaN, Infinity, -Infinity, -1])("rejects %s before creating a sandbox", async startTimeoutMs => {
+    const { calls, options } = server();
+    await expect(Sandbox.create({ ...options, template: "python", startTimeoutMs })).rejects.toThrow("finite and non-negative");
+    expect(calls).toEqual([]);
+  });
+
+  it.each([NaN, Infinity, -Infinity, -1])("rejects %s before polling a connected sandbox", async budget => {
+    const { calls, options } = server();
+    const sandbox = new Sandbox(new Controller(options), info("existing", "token"));
+    await expect(sandbox.waitUntilRunning(budget)).rejects.toThrow("finite and non-negative");
+    expect(calls).toEqual([]);
+  });
+});

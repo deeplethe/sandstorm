@@ -529,3 +529,14 @@ def test_templates_and_touch(master, controller):
     assert controller.list_templates() == ["python"]
     sb = controller.create_sandbox(template="python")
     assert controller.touch_sandbox(sb["id"])["tier"] == "hot"
+
+
+@pytest.mark.parametrize('budget', [float('nan'), float('inf'), float('-inf'), -1])
+@pytest.mark.parametrize('connect', [False, True])
+def test_invalid_readiness_budget_makes_no_requests(master, controller, budget, connect):
+    with pytest.raises(ValueError, match='finite and non-negative'):
+        if connect:
+            Sandbox.connect('existing', 'token', controller=controller, start_timeout=budget)
+        else:
+            Sandbox('python', controller=controller, start_timeout=budget)
+    assert master.requests == []
