@@ -123,3 +123,15 @@ Pre-alpha. Currently supports:
 Not yet:
 - `sandbox.files.read/write` — filesystem operations
 - Streaming output
+
+### Controlling lifecycle and retrying failed starts
+
+`sb.set_tier("frozen")`, `sb.set_tier("snapshot")`, and
+`sb.set_tier("detached")` request the corresponding lifecycle tier.
+`sb.touch()` marks the sandbox used and requests a return to hot. These
+operations update the desired state; the node carries out the transition
+asynchronously, and the sandbox's access token is retained.
+
+For sandboxes managed directly, use `Controller.set_sandbox_tier(id, tier)`.
+After correcting the cause of a quarantined start, call
+`Controller.retry_sandbox(id)` to clear the failure and allow another attempt.

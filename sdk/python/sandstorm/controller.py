@@ -217,6 +217,20 @@ class Controller:
             timeout=max(self.timeout, _BRANCH_TIMEOUT),
         )
 
+    def set_sandbox_tier(self, sandbox_id: str, tier: str) -> dict:
+        """Request ``hot``, ``frozen``, ``snapshot`` or ``detached``.
+
+        The response records desired state; the node performs the transition
+        asynchronously. The master validates the requested tier.
+        """
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/tier", {"tier": tier})
+
+    def retry_sandbox(self, sandbox_id: str) -> dict:
+        """Clear a failed sandbox's quarantine so its node can try again."""
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/retry")
+
     def exec_command(
         self,
         sandbox_id: str,
