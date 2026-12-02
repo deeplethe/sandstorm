@@ -399,6 +399,9 @@ export class Controller {
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
+        // The sandbox header is a custom credential: fetch does not strip
+        // it on cross-origin redirects as it does Authorization.
+        redirect: "manual",
       });
       if (!resp.ok) {
         let parsed: unknown;

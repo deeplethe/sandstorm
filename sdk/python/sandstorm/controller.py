@@ -44,6 +44,13 @@ _BRANCH_TIMEOUT = 185.0
 SANDBOX_TOKEN_HEADER = "X-Sandstorm-Sandbox-Token"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Both the API bearer and sandbox token belong to this master.
+        # urllib otherwise copies these headers to redirected hosts.
+        return None
+
+
 class ControllerError(RuntimeError):
     """Raised on non-2xx responses from the master.
 
@@ -115,6 +122,9 @@ class Controller:
             # to it, which is what we want: the master's CA is the only
             # issuer that should be able to sign for it.
             self._ssl_context = ssl.create_default_context(cafile=self.ca_file)
+        self._opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=self._ssl_context),
+        )
 
     # --- templates ------------------------------------------------
 
@@ -301,9 +311,8 @@ class Controller:
             headers[SANDBOX_TOKEN_HEADER] = sandbox_token
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(
+            with self._opener.open(
                 req, timeout=self.timeout if timeout is None else timeout,
-                context=self._ssl_context,
             ) as resp:
                 raw = resp.read()
                 if not raw:
