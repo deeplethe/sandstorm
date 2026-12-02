@@ -605,7 +605,27 @@ def handle(conn: socket.socket, addr) -> None:
                 err_fd = proc.stderr.fileno()
                 in_fd = proc.stdin.fileno()
 
-            _send_json(conn, {"stream": "started", "pid": proc.pid, "pty": use_pty})
+            def close_stream():
+                if use_pty:
+                    try:
+                        os.close(out_fd)
+                    except OSError:
+                        pass
+                else:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        try:
+                            pipe.close()
+                        except (OSError, ValueError):
+                            pass
+
+            try:
+                _send_json(conn, {"stream": "started", "pid": proc.pid, "pty": use_pty})
+            except BaseException:
+                # No reader/relay loop exists yet to own this process. A
+                # disconnect during the handshake must not orphan it.
+                _kill_process_group(proc)
+                close_stream()
+                raise
 
             # Event to signal that the reader thread has finished and sent
             # the exit code. The main loop uses select.select on the socket
@@ -738,12 +758,7 @@ def handle(conn: socket.socket, addr) -> None:
                 # Wait for the reader thread to finish (with timeout) so the
                 # exit_code message is sent before the socket closes.
                 reader_thread.join(timeout=3)
-                # Close the PTY master fd to prevent fd leaks.
-                if use_pty:
-                    try:
-                        os.close(out_fd)
-                    except OSError:
-                        pass
+                close_stream()
 
         else:
             _send_json(conn, {"error": f"unknown action: {action}", "exit_code": 1})
