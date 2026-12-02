@@ -182,6 +182,28 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 return json.loads(buf[: nl + 1]), bytes(buf[nl + 1 :])
         return None, bytes(buf)
 
+    def test_multiple_normal_requests_share_one_connection(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        commands = [
+            {"action": "ping"},
+            {"action": "exec", "args": [sys.executable, "-c", "print('second reply')"]},
+            {"action": "ping"},
+        ]
+        b.sendall("".join(json.dumps(command) + "\n" for command in commands).encode())
+        try:
+            first, leftover = self._read_json_line(b)
+            second, leftover = self._read_json_line(b, leftover)
+            third, _ = self._read_json_line(b, leftover)
+            self.assertTrue(first["pong"])
+            self.assertEqual(second["stdout"], "second reply\n")
+            self.assertEqual(second["exit_code"], 0)
+            self.assertTrue(third["pong"])
+        finally:
+            b.close()
+            handler.join(2)
+        self.assertFalse(handler.is_alive())
+
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
 

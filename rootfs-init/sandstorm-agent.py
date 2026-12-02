@@ -3,8 +3,8 @@
 commands from the host via TCP on port 8888.
 
 Protocol: each request is one JSON object terminated by '\n'. Response is
-one JSON object terminated by '\n'. Multiple requests on one connection
-are allowed.
+one JSON object terminated by '\n'. Multiple non-stream requests may share
+a connection. A stream owns its connection until the process exits.
 
 Actions:
   {"action": "ping"}
@@ -490,12 +490,11 @@ def _send_json(conn: socket.socket, obj) -> None:
     conn.sendall((json.dumps(obj) + "\n").encode())
 
 
-def handle(conn: socket.socket, addr) -> None:
+def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> bool:
     try:
-        line_reader = BufferedLineReader(conn)
         line = line_reader.readline()
         if not line:
-            return
+            return False
         cmd = json.loads(line)
         action = cmd.get("action")
 
@@ -747,6 +746,9 @@ def handle(conn: socket.socket, addr) -> None:
 
         else:
             _send_json(conn, {"error": f"unknown action: {action}", "exit_code": 1})
+        # A stream owns its connection until the process exits. Ordinary
+        # request/reply actions can reuse the same buffered connection.
+        return action != "stream"
 
     except Exception as e:
         try:
@@ -759,6 +761,14 @@ def handle(conn: socket.socket, addr) -> None:
                 },
             )
         except OSError:
+            pass
+        return False
+
+
+def handle(conn: socket.socket, addr) -> None:
+    try:
+        reader = BufferedLineReader(conn)
+        while _handle_request(conn, reader):
             pass
     finally:
         try:
