@@ -77,8 +77,8 @@ case "$MODE" in
         echo "    from: $KERNEL_URL"
         echo "    to:   $OUT_PATH"
         TMP="$(mktemp -t sandstorm-vmlinux.XXXXXX)"
-        # shellcheck disable=SC2064
-        trap "rm -f '$TMP'" EXIT
+        STAGED=""
+        trap 'rm -f "$TMP"; if [ -n "$STAGED" ]; then $SUDO rm -f "$STAGED"; fi' EXIT
         curl -fL --progress-bar -o "$TMP" "$KERNEL_URL"
         if [ -n "$EXPECTED_SHA256" ]; then
             echo "==> verifying sha256"
@@ -88,8 +88,13 @@ case "$MODE" in
                 exit 1
             fi
         fi
-        $SUDO cp "$TMP" "$OUT_PATH"
-        $SUDO chmod 644 "$OUT_PATH"
+        # Keep a working kernel intact if copying or chmod fails. Stage on
+        # the destination filesystem so the final rename is atomic.
+        STAGED="$($SUDO mktemp "$INSTALL_DIR/.sandstorm-vmlinux.XXXXXX")"
+        $SUDO cp "$TMP" "$STAGED"
+        $SUDO chmod 644 "$STAGED"
+        $SUDO mv -f "$STAGED" "$OUT_PATH"
+        STAGED=""
         ;;
     build)
         echo "==> building from source via scripts/build-guest-kernel.sh"
