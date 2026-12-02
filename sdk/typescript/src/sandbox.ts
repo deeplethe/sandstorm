@@ -44,6 +44,7 @@ export class Sandbox {
   // response carries it, and nothing can reach into the sandbox without it.
   private readonly token: string | undefined;
   private killed = false;
+  private killing: Promise<void> | undefined;
 
   constructor(controller: Controller, info: SandboxInfo) {
     this.controller = controller;
@@ -198,8 +199,16 @@ export class Sandbox {
   /** Terminate the sandbox. Idempotent. */
   async kill(): Promise<void> {
     if (this.killed) return;
-    await this.controller.killSandbox(this.id);
-    this.killed = true;
+    if (!this.killing) {
+      this.killing = this.controller.killSandbox(this.id).then(() => {
+        this.killed = true;
+      }).finally(() => {
+        // A failed deletion may be retried. Concurrent callers observe
+        // the same request rather than racing a second DELETE against it.
+        this.killing = undefined;
+      });
+    }
+    await this.killing;
   }
 
   /** Convenience: create + run callback + kill. */
