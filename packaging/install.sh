@@ -346,7 +346,10 @@ if [ -n "$TOKEN" ]; then
 fi
 
 systemctl daemon-reload
-systemctl enable --now "$(basename "$UNIT")"
+systemctl enable "$(basename "$UNIT")"
+# enable --now leaves an already-running node on its old binary and
+# settings. restart also starts a newly installed unit.
+systemctl restart "$(basename "$UNIT")"
 if [ -n "$LISTEN" ]; then
   CODE="$STATE/pki/node/pairing-code"
   for _ in $(seq 1 50); do [ -s "$CODE" ] && break; sleep 0.2; done

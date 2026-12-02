@@ -49,7 +49,10 @@ EOF
 #!/bin/sh
 if [ "\$1" = dgst ]; then cat >/dev/null; echo "SHA2-256(stdin)= $PIN"; else cat "\$3"; fi
 EOF
-  printf '#!/bin/sh\nexit 0\n' > "$T/stub/systemctl"
+  cat > "$T/stub/systemctl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T/systemctl.calls"
+EOF
   printf '#!/bin/sh\necho 0\n' > "$T/stub/id"
   cat > "$T/stub/cp" <<EOF
 #!/bin/sh
@@ -72,6 +75,7 @@ run() {
   # PATH, a SANDSTORM_* left set) decides the case.
   set +e
   env -i PATH="$T/stub:/usr/bin:/bin" HOME="$T" \
+    TMPDIR="$T" \
     SANDSTORM_MASTER_URL=https://master.test \
     SANDSTORM_NODE_TOKEN="$PIN.secret" \
     SANDSTORM_BIN="$T/root/sandstormd" \
@@ -101,6 +105,8 @@ check "  and says what is missing" said "gvisor needs runsc"
 setup
 run SANDSTORM_BACKEND=gvisor SANDSTORM_RUNSC="$T/runsc"
 check "gvisor with runsc installs" [ "$code" = 0 ]
+check "  enables the unit on boot" grep -qx 'enable sandstorm-node.service' "$T/systemctl.calls"
+check "  restarts an existing node onto the installed binary" grep -qx 'restart sandstorm-node.service' "$T/systemctl.calls"
 check "  the node's own preflight ran for runsc" grep -q -- "--backend runsc --runsc $T/runsc" "$T/preflight.args"
 check "  the backend file says runsc" backend_is runsc
 check "  the unit reads the backend file" unit_has "--backend-file $T/state/backend"
