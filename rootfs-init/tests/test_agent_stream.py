@@ -449,5 +449,38 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
         a.close()
 
 
+class TestExecTimeout(unittest.TestCase):
+    def test_timeout_stops_descendants_after_the_shell_exits(self):
+        module, env_path = _load_agent_module()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                marker = os.path.join(tmp, "orphan-ran")
+                child = "import pathlib,time,sys; time.sleep(1); pathlib.Path(sys.argv[1]).touch()"
+                parent = (
+                    "import subprocess,sys; "
+                    "subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2]])"
+                )
+                with self.assertRaises(module.subprocess.TimeoutExpired):
+                    module._exec_command(
+                        [sys.executable, "-c", parent, child, marker],
+                        timeout=0.2, env=module.GUEST_ENV,
+                    )
+                time.sleep(1.1)
+                self.assertFalse(os.path.exists(marker), "timed-out command left a live descendant")
+        finally:
+            os.unlink(env_path)
+
+    def test_success_keeps_stdout_stderr_and_exit_status(self):
+        module, env_path = _load_agent_module()
+        try:
+            result = module._exec_command(
+                [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr); sys.exit(7)"],
+                timeout=5, env=module.GUEST_ENV,
+            )
+            self.assertEqual((result.stdout, result.stderr, result.returncode), (b"out\n", b"err\n", 7))
+        finally:
+            os.unlink(env_path)
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
