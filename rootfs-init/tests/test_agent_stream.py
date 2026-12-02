@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 
 def _load_agent_module():
@@ -181,6 +182,49 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
             if nl >= 0:
                 return json.loads(buf[: nl + 1]), bytes(buf[nl + 1 :])
         return None, bytes(buf)
+
+    def test_failed_start_notification_reaps_process_and_closes_streams(self):
+        for use_pty in (False, True):
+            with self.subTest(pty=use_pty):
+                a, b = self._make_pair()
+                processes = []
+                fds = []
+                popen = self.module.subprocess.Popen
+                openpty = self.module.pty.openpty
+
+                def spawn(*args, **kwargs):
+                    proc = popen(*args, **kwargs)
+                    processes.append(proc)
+                    return proc
+
+                def allocate_pty():
+                    pair = openpty()
+                    fds.extend(pair)
+                    return pair
+
+                b.sendall((json.dumps({"action": "stream", "args": [sys.executable, "-c", "import time; time.sleep(60)"], "pty": use_pty}) + "\n").encode())
+                try:
+                    with patch.object(self.module.subprocess, "Popen", side_effect=spawn), \
+                         patch.object(self.module.pty, "openpty", side_effect=allocate_pty), \
+                         patch.object(self.module, "_send_json", side_effect=BrokenPipeError):
+                        self.module.handle(a, ("test",))
+                    self.assertEqual(len(processes), 1)
+                    proc = processes[0]
+                    self.assertIsNotNone(proc.poll(), "handshake failure left process running")
+                    if use_pty:
+                        for fd in fds:
+                            with self.assertRaises(OSError):
+                                os.fstat(fd)
+                    else:
+                        self.assertTrue(all(pipe.closed for pipe in (proc.stdin, proc.stdout, proc.stderr)))
+                finally:
+                    for proc in processes:
+                        if proc.poll() is None:
+                            self.module._kill_process_group(proc, grace=0.05)
+                        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                pipe.close()
+                    b.close()
 
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
