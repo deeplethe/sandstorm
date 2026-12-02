@@ -82,6 +82,26 @@ FC_AARCH64_SHA256="9e3641071de140979afaac0c52fdc107baeba398bdb5709c12f77ee469207
 die() { echo "install: $*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# One literal systemd item, not shell syntax: quote whitespace and escape
+# backslashes, quotes and unit specifiers. ExecStart's ':' prefix below
+# also keeps dollar signs in operator-supplied paths from becoming variables.
+unit_quote() {
+  printf '%s\n' "$1" | awk '
+    BEGIN { ORS=""; printf "\"" }
+    {
+      if (NR > 1) printf "\\n"
+      for (i=1; i<=length($0); i++) {
+        c=substr($0,i,1)
+        if (c == "\\" || c == "\"") printf "\\"
+        if (c == "%") printf "%%%%"
+        else if (c == "\t") printf "\\t"
+        else if (c == "\r") printf "\\r"
+        else printf "%s", c
+      }
+    }
+    END { printf "\"" }'
+}
+
 [ "$(id -u)" = 0 ] || die "run this as root (the node manages netns and cgroups)"
 if [ -z "$LISTEN" ]; then
   [ -n "$TOKEN" ] || die "SANDSTORM_NODE_TOKEN is not set; mint one with \`sandstormd node-token\` or from the console -- or set SANDSTORM_LISTEN=0.0.0.0:80 to have the master connect to this node instead"
@@ -200,12 +220,11 @@ fi
 # makes when it starts on this backend. If it would refuse to start, refuse
 # to install it.
 if [ "$BACKEND" = firecracker ]; then
-  CHECK="--backend firecracker --firecracker $FC_BIN --fc-kernel $FC_KERNEL"
+  set -- --backend firecracker --firecracker "$FC_BIN" --fc-kernel "$FC_KERNEL"
 else
-  CHECK="--backend runsc --runsc $RUNSC"
+  set -- --backend runsc --runsc "$RUNSC"
 fi
-# shellcheck disable=SC2086 # word-split on purpose: CHECK is flags
-"$TMP/sandstormd" preflight $CHECK --work-dir "$STATE" \
+"$TMP/sandstormd" preflight "$@" --work-dir "$STATE" \
   || die "this machine cannot run $BACKEND (above). Nothing was installed"
 
 install -D -m 0755 "$TMP/sandstormd" "$BIN"
@@ -225,10 +244,10 @@ if [ "$BACKEND" = firecracker ]; then echo firecracker; else echo runsc; fi > "$
 echo "install: backend $BACKEND, recorded in $STATE/backend"
 
 if [ -n "$LISTEN" ]; then
-  CONNECT="--listen $LISTEN"
+  CONNECT="--listen $(unit_quote "$LISTEN")"
   CONNECT_NOTE="It waits on $LISTEN for the master to connect."
 else
-  CONNECT="--master-url $MASTER"
+  CONNECT="--master-url $(unit_quote "$MASTER")"
   CONNECT_NOTE="It dials the master, so this machine needs no inbound port."
 fi
 
@@ -242,16 +261,16 @@ Wants=network-online.target
 [Service]
 Type=simple
 # A node only. $CONNECT_NOTE
-ExecStart=$BIN serve --node \\
+ExecStart=$(unit_quote ":$BIN") serve --node \\
   $CONNECT \\
-  --node-id $NODE_ID \\
-  --state-db $STATE/node.db \\
-  --pki-dir $STATE/pki \\
-  --work-dir $STATE \\
-  --backend-file $STATE/backend \\
-  --runsc $RUNSC \\
-  --firecracker $FC_BIN \\
-  --fc-kernel $FC_KERNEL
+  --node-id $(unit_quote "$NODE_ID") \\
+  --state-db $(unit_quote "$STATE/node.db") \\
+  --pki-dir $(unit_quote "$STATE/pki") \\
+  --work-dir $(unit_quote "$STATE") \\
+  --backend-file $(unit_quote "$STATE/backend") \\
+  --runsc $(unit_quote "$RUNSC") \\
+  --firecracker $(unit_quote "$FC_BIN") \\
+  --fc-kernel $(unit_quote "$FC_KERNEL")
 # on-failure covers a backend switch too: the node exits 75 once it has
 # rewritten $STATE/backend, to be started again on the new engine.
 Restart=on-failure
@@ -291,7 +310,7 @@ ProtectHome=true
 # and fails every sandbox with
 #     creating netns: ["ip","netns","add",...] failed
 # which is what it did on bm until this line was added.
-ReadWritePaths=$STATE /sys/fs/cgroup /run
+ReadWritePaths=$(unit_quote "$STATE") /sys/fs/cgroup /run
 ProtectControlGroups=false
 ProtectKernelTunables=true
 ProtectKernelModules=true
