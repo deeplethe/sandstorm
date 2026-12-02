@@ -7,6 +7,13 @@
 /** Where a sandbox is in the idle lifecycle, warmest first. */
 export type Tier = "hot" | "frozen" | "snapshot" | "detached";
 
+/** Stored network policy. Empty lists may be omitted by the master. */
+export interface EgressPolicy {
+  internet: boolean;
+  allow?: string[];
+  deny?: string[];
+}
+
 export interface SnapshotInfo {
   tag: string;
   node_id: string;
@@ -53,6 +60,7 @@ export interface SandboxInfo {
   snapshot_tag?: string;
   /** The override in force. Absent when the template's applies. */
   memory_limit_mib?: number;
+  egress?: EgressPolicy;
   /** Why it is not up, when it is not. */
   last_error?: string;
   error_attempts?: number;
@@ -74,6 +82,7 @@ export interface SpawnOptions {
   port?: number;
   volume?: string;
   memory_limit_mib?: number;
+  egress?: Partial<EgressPolicy>;
   /** Accepted and ignored: every sandbox has its own namespace. */
   per_child_netns?: boolean;
 }

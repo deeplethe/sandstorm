@@ -28,6 +28,7 @@ export {
 export { Sandbox } from "./sandbox.js";
 export type {
   BranchOptions,
+  EgressPolicy,
   EvalResult,
   ExecOptions,
   ExecResult,

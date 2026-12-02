@@ -3,7 +3,7 @@ import {
   type ControllerOptions,
   type CreateOptions,
 } from "./controller.js";
-import type { ExecResult, PingResult, SandboxInfo, SnapshotInfo } from "./types.js";
+import type { EgressPolicy, ExecResult, PingResult, SandboxInfo, SnapshotInfo } from "./types.js";
 
 /**
  * The master stops retrying a sandbox that has failed to start this many
@@ -172,6 +172,13 @@ export class Sandbox {
       throw new Error(`eval error (exit ${r.exit_code}): ${r.error}`);
     }
     return r.result ?? "";
+  }
+
+  /** Change named network policy fields, retaining fields omitted here. */
+  async setEgress(changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    const egress = await this.controller.setSandboxEgress(this.id, changes);
+    this.info = { ...this.info, egress };
+    return egress;
   }
 
   /** Check the sandbox answers. See {@link PingResult}. */

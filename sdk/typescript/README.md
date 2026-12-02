@@ -167,3 +167,12 @@ Mock fetch by passing your own implementation to the `Controller` constructor (s
 ## License
 
 Apache-2.0.
+
+## Network policy
+
+Pass `egress: { internet: false, allow: ["10.1.0.0/16"] }` in creation
+options to override the master's default. `await sandbox.setEgress({ allow: [] })`
+clears the allow list while retaining fields omitted from the change.
+`Controller` exposes `getDefaultEgress`, `setDefaultEgress` and
+`setSandboxEgress`. Default changes apply only to future sandboxes; the
+master validates the IPv4/CIDR entries and applies changes on the node.
