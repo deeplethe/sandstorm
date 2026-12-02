@@ -176,3 +176,10 @@ clears the allow list while retaining fields omitted from the change.
 `Controller` exposes `getDefaultEgress`, `setDefaultEgress` and
 `setSandboxEgress`. Default changes apply only to future sandboxes; the
 master validates the IPv4/CIDR entries and applies changes on the node.
+
+### Querying a large fleet
+
+`controller.listSandboxes({ tier: "snapshot", nodeId: "node-a", query: "worker",
+failing: true, limit: 50, offset: 0 })` filters and pages on the master before
+transferring results. `query` matches an id or template name. Calling
+`listSandboxes()` without options retains the full-list behavior.

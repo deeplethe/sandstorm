@@ -159,3 +159,15 @@ asynchronously, and the sandbox's access token is retained.
 For sandboxes managed directly, use `Controller.set_sandbox_tier(id, tier)`.
 After correcting the cause of a quarantined start, call
 `Controller.retry_sandbox(id)` to clear the failure and allow another attempt.
+
+### Querying a large fleet
+
+Filter and page on the master to avoid downloading every sandbox:
+
+```python
+page = master.list_sandboxes(tier="snapshot", node_id="node-a",
+                             query="worker", failing=True, limit=50, offset=0)
+```
+
+`query` matches the id or template name. Omit all options to retain the
+original full-list behavior. Advance `offset` to request another page.
