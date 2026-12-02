@@ -304,3 +304,24 @@ describe("sandbox readiness deadline", () => {
     expect(onTimeout).toHaveBeenCalledWith(new Error("sandbox a did not start within 100 ms; last error: no reason recorded"));
   });
 });
+
+describe("Sandbox.with cleanup failures", () => {
+  it("preserves the callback error when deletion also fails", async () => {
+    const { options } = server();
+    const fetchImpl = options.fetch;
+    options.fetch = async (input, init) => init?.method === "DELETE"
+      ? Response.json({ error: "cleanup unavailable" }, { status: 503 })
+      : fetchImpl(input, init);
+    const original = new Error("work failed");
+    await expect(Sandbox.with({ ...options, template: "python" }, async () => { throw original; })).rejects.toBe(original);
+  });
+
+  it("reports deletion failures after successful work", async () => {
+    const { options } = server();
+    const fetchImpl = options.fetch;
+    options.fetch = async (input, init) => init?.method === "DELETE"
+      ? Response.json({ error: "cleanup unavailable" }, { status: 503 })
+      : fetchImpl(input, init);
+    await expect(Sandbox.with({ ...options, template: "python" }, async () => 42)).rejects.toMatchObject({ status: 503 });
+  });
+});
