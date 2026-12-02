@@ -283,9 +283,14 @@ def settle(c: Client, made: list[dict], secs: float) -> dict:
     }
 
 
-def fleet_snapshot(c: Client) -> dict:
+def fleet_snapshot(c: Client, *, required: bool = False) -> dict:
     st, nodes, _ = c.call("GET", "/v1/nodes")
     st2, boxes, _ = c.call("GET", "/v1/sandboxes")
+    if required:
+        if st != 200 or not isinstance(nodes, list):
+            raise RuntimeError(f"cannot read node inventory ({st}): {_msg(nodes)}")
+        if st2 != 200 or not isinstance(boxes, list):
+            raise RuntimeError(f"cannot read sandbox inventory ({st2}): {_msg(boxes)}")
     return {
         "nodes": nodes if st == 200 else [],
         "sandboxes": boxes if st2 == 200 else [],
@@ -320,7 +325,9 @@ def run(args) -> dict:
                 )
             sys.exit(f"cannot reach {args.master}: {why}{hint}")
         sys.exit(f"master not answering at {args.master} (/healthz -> {st})")
-    snap = fleet_snapshot(c)
+    # The existing-work safeguard needs a successful inventory, not the
+    # empty fallback used for best-effort samples during a run.
+    snap = fleet_snapshot(c, required=True)
     nodes = snap["nodes"]
     up = [n for n in nodes if n.get("connected")]
     if not up:
