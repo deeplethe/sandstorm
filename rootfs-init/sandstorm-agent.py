@@ -173,6 +173,7 @@ def _start_app() -> None:
 if __name__ == "__main__":
     _start_app()
 
+import codecs
 import itertools
 import pty
 import select
@@ -618,6 +619,14 @@ def handle(conn: socket.socket, addr) -> None:
             # both be drained — a child writing more than the pipe capacity
             # to stderr would block forever if stderr is never read.
             def _stream_reader():
+                decoders = {fd: codecs.getincrementaldecoder("utf-8")("replace")
+                            for fd in (out_fd, err_fd) if fd is not None}
+
+                def forward(fd, data, final=False):
+                    text = decoders[fd].decode(data, final=final)
+                    if text:
+                        _send_json(conn, {"out" if fd == out_fd else "err": text})
+
                 try:
                     if use_pty:
                         while True:
@@ -630,7 +639,7 @@ def handle(conn: socket.socket, addr) -> None:
                                             data = os.read(out_fd, 65536)
                                             if not data:
                                                 break
-                                            _send_json(conn, {"out": data.decode("utf-8", "replace")})
+                                            forward(out_fd, data)
                                         except OSError:
                                             break
                                     break
@@ -641,7 +650,8 @@ def handle(conn: socket.socket, addr) -> None:
                                 break
                             if not data:
                                 break
-                            _send_json(conn, {"out": data.decode("utf-8", "replace")})
+                            forward(out_fd, data)
+                        forward(out_fd, b"", final=True)
                     else:
                         # Non-PTY: multiplex stdout and stderr via select.
                         # Track which fds are still open to avoid busy-looping
@@ -660,13 +670,13 @@ def handle(conn: socket.socket, addr) -> None:
                                 except OSError:
                                     data = b""
                                 if not data:
+                                    forward(fd, b"", final=True)
                                     # EOF on this stream — remove from watched
                                     # to prevent busy-looping.
                                     watched.remove(fd)
                                     eof_count += 1
                                     continue
-                                label = "out" if fd == out_fd else "err"
-                                _send_json(conn, {label: data.decode("utf-8", "replace")})
+                                forward(fd, data)
                         # All streams EOF'd — wait for process to exit.
                 except (OSError, ValueError):
                     pass

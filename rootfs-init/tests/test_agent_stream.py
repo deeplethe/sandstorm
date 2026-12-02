@@ -182,6 +182,37 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 return json.loads(buf[: nl + 1]), bytes(buf[nl + 1 :])
         return None, bytes(buf)
 
+    def test_split_utf8_is_preserved_on_each_output_stream(self):
+        for use_pty in (False, True):
+            with self.subTest(pty=use_pty):
+                a, b = self._make_pair()
+                handler = self._start_handle(a)
+                code = (
+                    "import os,time; "
+                    "os.write(1,b'\\xe4'); os.write(2,b'\\xf0'); time.sleep(.15); "
+                    "os.write(1,b'\\xb8\\xad'); os.write(2,b'\\x9f\\x98\\x80'); "
+                    "time.sleep(.15); os.write(1,b'\\xe2')"
+                )
+                if use_pty:
+                    # PTY deliberately combines stderr with stdout: write a
+                    # single character in separate reads on that byte stream.
+                    code = "import os,time; os.write(1,b'\\xe4'); time.sleep(.15); os.write(1,b'\\xb8\\xad\\xe2')"
+                b.sendall((json.dumps({"action": "stream", "args": [sys.executable, "-c", code], "pty": use_pty}) + "\n").encode())
+                output = {"out": "", "err": ""}
+                leftover = b""
+                while True:
+                    message, leftover = self._read_json_line(b, leftover)
+                    self.assertIsNotNone(message)
+                    for label in output:
+                        output[label] += message.get(label, "")
+                    if "exit_code" in message:
+                        self.assertEqual(message["exit_code"], 0)
+                        break
+                self.assertEqual(output["out"], "中\ufffd")
+                self.assertEqual(output["err"], "" if use_pty else "😀")
+                b.close()
+                handler.join(5)
+
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
 
