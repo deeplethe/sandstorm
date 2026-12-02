@@ -379,22 +379,24 @@ def cmd_fill(fleet, out, a):
     token, which the master hands out once, at create. So they go to
     --tokens -- a file of secrets, kept out of the results.
     """
-    keep = open(a.tokens, "a", buffering=1)
-    made, nxt = 0, time.time()
-    while made < a.count:
-        sb, st, err, took = fleet.create(a.template)
-        if sb is None:
-            # Every node under its floor: the master says so rather than
-            # placing. Come back shortly, as loadtest.py --through-refusals does.
-            out.write("create_refused", status=st, error=str(err)[:160])
-            time.sleep(1)
-            nxt = time.time()
-            continue
-        keep.write(json.dumps({k: sb.get(k) for k in ("id", "token", "node_id", "gateway_port")}) + "\n")
-        made += 1
-        out.write("created", id=sb["id"], n=made, accepted_s=round(took, 4))
-        nxt += 1.0 / a.rate
-        time.sleep(max(0.0, nxt - time.time()))
+    with open(a.tokens, "a", buffering=1) as keep:
+        made, nxt = 0, time.time()
+        while made < a.count:
+            sb, st, err, took = fleet.create(a.template)
+            if sb is None:
+                # Every node under its floor: the master says so rather than
+                # placing. Come back shortly, as loadtest.py --through-refusals does.
+                out.write("create_refused", status=st, error=str(err)[:160])
+                if st != 503:
+                    raise RuntimeError(f"fill cannot create a sandbox: {st} {err}")
+                time.sleep(1)
+                nxt = time.time()
+                continue
+            keep.write(json.dumps({k: sb.get(k) for k in ("id", "token", "node_id", "gateway_port")}) + "\n")
+            made += 1
+            out.write("created", id=sb["id"], n=made, accepted_s=round(took, 4))
+            nxt += 1.0 / a.rate
+            time.sleep(max(0.0, nxt - time.time()))
 
 
 def cmd_probe(fleet, out, a):
