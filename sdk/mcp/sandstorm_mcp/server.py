@@ -191,6 +191,8 @@ def spawn_sandboxes(
     """
     if (template is None) == (snapshot_tag is None):
         raise ValueError("give a template or a snapshot_tag, not both or neither")
+    if not math.isfinite(start_timeout_secs) or start_timeout_secs < 0:
+        raise ValueError("start_timeout_secs must be finite and non-negative")
     body: dict[str, Any] = {"n": n}
     if template is not None:
         body["template"] = template

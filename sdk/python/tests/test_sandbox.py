@@ -674,3 +674,15 @@ def test_list_sandboxes_sends_server_filters_without_losing_false_or_zero(master
     assert parse_qs(urlsplit(path).query) == expected
     if not options:
         assert path == '/v1/sandboxes'
+
+
+
+@pytest.mark.parametrize('budget', [float('nan'), float('inf'), float('-inf'), -1])
+@pytest.mark.parametrize('connect', [False, True])
+def test_invalid_readiness_budget_makes_no_requests(master, controller, budget, connect):
+    with pytest.raises(ValueError, match='finite and non-negative'):
+        if connect:
+            Sandbox.connect('existing', 'token', controller=controller, start_timeout=budget)
+        else:
+            Sandbox('python', controller=controller, start_timeout=budget)
+    assert master.requests == []
