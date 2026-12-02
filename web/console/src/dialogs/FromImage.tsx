@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
 import { useEscape } from "../components/hooks";
+import { commandArgs } from "../command";
 
 export function FromImage({ open, onClose, onStarted }: { open: boolean; onClose: () => void; onStarted: () => void }) {
   const [name, setName] = useState(""), [image, setImage] = useState("");
@@ -17,8 +18,8 @@ export function FromImage({ open, onClose, onStarted }: { open: boolean; onClose
     setErr(""); setBusy(true);
     const body: { name: string; image: string; memory_max_mib: number; port?: number; args?: string[] } = { name: name.trim(), image: image.trim(), memory_max_mib: Number(memory) || 512 };
     if (port) body.port = Number(port);
-    if (args.trim()) body.args = args.trim().split(/\s+/);
     try {
+      if (args.trim()) body.args = commandArgs(args);
       await api("/v1/templates/from-image", body);
       setName(""); setImage(""); setPort(""); setArgs("");
       onStarted(); onClose();
@@ -36,6 +37,7 @@ export function FromImage({ open, onClose, onStarted }: { open: boolean; onClose
         <label htmlFor="tplMemory">Memory limit, MiB</label><input id="tplMemory" type="number" min="16" value={memory} onChange={(e) => setMemory(e.target.value)} />
         <label htmlFor="tplPort">Port it serves on</label><input id="tplPort" type="number" min="1" max="65535" placeholder="the one the image exposes" value={port} onChange={(e) => setPort(e.target.value)} />
         <label htmlFor="tplArgs">Command</label><input id="tplArgs" placeholder="the image's" value={args} onChange={(e) => setArgs(e.target.value)} />
+        <div className="note">Use quotes or backslashes for arguments containing spaces. Shell expansion is not performed.</div>
         <div className="note">On Firecracker nodes the image needs bash and python3.</div>
         <button type="submit" className="go" disabled={busy}>Pull it</button>
         <div className="err">{err}</div>
