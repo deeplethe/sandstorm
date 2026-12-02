@@ -4,7 +4,7 @@
 // installed listening and handed over with its pairing code. Either way the
 // backend is chosen here and carried into the command, and the installer
 // checks the machine can run it before it installs anything.
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AddedNode, BootstrapView } from "../types";
 import { api, ApiError } from "../api";
@@ -43,6 +43,8 @@ export function AddNode({ open, onClose }: { open: boolean; onClose: () => void 
   const [ok, setOk] = useState(""), [busy, setBusy] = useState(false);
   const [backend, setBackend] = useState<BackendChoice>("auto");
   const [fcKernel, setFcKernel] = useState(""), [stateDir, setStateDir] = useState("");
+  const commandRequest = useRef(0);
+  useEffect(() => { commandRequest.current++; return () => { commandRequest.current++; }; }, [open]);
   useEscape(open, onClose);
 
   const opts: InstallOpts = { backend, fcKernel: fcKernel.trim(), stateDir: stateDir.trim() };
@@ -50,12 +52,16 @@ export function AddNode({ open, onClose }: { open: boolean; onClose: () => void 
   const pathsOk = !kernelHint && !dirHint;
   const pairingFile = `${opts.stateDir || "/var/lib/sandstorm"}/pki/node/pairing-code`;
   // A command already made says what was chosen when it was made.
-  const choose = (f: () => void) => { f(); setMint(null); };
+  const choose = (f: () => void) => { commandRequest.current++; f(); setMint(null); };
   const tab = (l: boolean) => { setListen(l); setErr(""); };
   const makeCommand = async () => {
+    const request = ++commandRequest.current;
     setErr("");
-    try { setMint(await api<BootstrapView>("/v1/node-bootstrap", { ttl_secs: 900, master_url: location.origin, ...bootstrapFields(opts) })); }
-    catch (e) { setErr(<><b>Could not make a command.</b><details><summary>Details</summary><code>{String((e as Error).message || e)}</code></details></>); }
+    try {
+      const result = await api<BootstrapView>("/v1/node-bootstrap", { ttl_secs: 900, master_url: location.origin, ...bootstrapFields(opts) });
+      if (request === commandRequest.current) setMint(result);
+    }
+    catch (e) { if (request === commandRequest.current) setErr(<><b>Could not make a command.</b><details><summary>Details</summary><code>{String((e as Error).message || e)}</code></details></>); }
   };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
