@@ -92,7 +92,7 @@ export function BuildSnapshot({ open, onClose, onLive, onSaved }: Props) {
     return j as ExecView;
   }
   async function runLine(cmd: string): Promise<ExecView> {
-    const script = (b.cwd ? `cd ${shq(b.cwd)} 2>/dev/null || cd /\n` : "") + `${cmd}\n__rc=$?\nprintf '\\036%s' "$(pwd)"\nexit $__rc`;
+    const script = (b.cwd ? `cd ${shq(b.cwd)} || exit 1\n` : "") + `${cmd}\n__rc=$?\nprintf '\\036%s' "$(pwd)"\nexit $__rc`;
     const r = await execIn(["sh", "-c", script], BD_TIMEOUT);
     let out = r.stdout || "";
     const k = out.lastIndexOf("\x1e");
