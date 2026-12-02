@@ -182,6 +182,22 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 return json.loads(buf[: nl + 1]), bytes(buf[nl + 1 :])
         return None, bytes(buf)
 
+    def test_partial_input_does_not_hold_an_exited_process_open(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        b.sendall((json.dumps({"action": "stream", "args": [sys.executable, "-c", "import time; time.sleep(.2)"], "pty": False}) + "\n").encode())
+        try:
+            started, leftover = self._read_json_line(b)
+            self.assertEqual(started.get("stream"), "started")
+            b.sendall(b'{"in":')
+            message, _ = self._read_json_line(b, leftover)
+            self.assertEqual(message, {"exit_code": 0})
+            handler.join(2)
+            self.assertFalse(handler.is_alive(), "partial client JSON blocked session cleanup")
+        finally:
+            b.close()
+            handler.join(5)
+
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
 

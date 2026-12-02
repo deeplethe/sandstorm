@@ -473,6 +473,12 @@ class BufferedLineReader:
         del self._buf[: nl + 1]
         return line
 
+    def receive(self) -> bool:
+        """Buffer one socket read; do not wait for the rest of a JSON line."""
+        chunk = self._conn.recv(4096)
+        self._buf.extend(chunk)
+        return bool(chunk)
+
 
 def _recv_line(conn: socket.socket) -> bytes:
     buf = bytearray()
@@ -702,7 +708,13 @@ def handle(conn: socket.socket, addr) -> None:
                         r, _, _ = select.select([conn], [], [], 0.5)
                         if not r:
                             continue  # No data; loop re-checks reader_done.
-                        line = line_reader.readline()
+                        # Readability promises bytes, not a complete JSON
+                        # line. Keep checking reader_done between fragments.
+                        if not line_reader.receive():
+                            break
+                        line = line_reader.try_readline()
+                        if line is None:
+                            continue
                     if not line:
                         break
                     try:
