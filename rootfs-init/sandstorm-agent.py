@@ -177,6 +177,7 @@ if __name__ == "__main__":
 
 import codecs
 import itertools
+import math
 import pty
 import select
 import shlex
@@ -240,6 +241,7 @@ def _load_recipe_env(path: str = "/etc/sandstorm-recipe.env") -> dict:
     consumed keys:
 
       SANDSTORM_WARMUP_CMD   shell-tokenised command to spawn before serving
+      SANDSTORM_WARMUP_TIMEOUT ready handshake budget in seconds (default 120)
       SANDSTORM_AGENT_LANG   "node" routes the `eval` action to the warmup
                          subprocess via a stdin/stdout JSON bridge.
                          Anything else (or absent) keeps the default
@@ -269,7 +271,7 @@ RECIPE_ENV = _load_recipe_env()
 # Allow process env vars to override the recipe file. Useful for dev
 # smoke tests on the host before baking a real rootfs, and for kernel
 # cmdline-injected overrides at boot.
-for _override_key in ("SANDSTORM_WARMUP_CMD", "SANDSTORM_AGENT_LANG"):
+for _override_key in ("SANDSTORM_WARMUP_CMD", "SANDSTORM_AGENT_LANG", "SANDSTORM_WARMUP_TIMEOUT"):
     if _override_key in os.environ:
         RECIPE_ENV[_override_key] = os.environ[_override_key]
 AGENT_LANG = RECIPE_ENV.get("SANDSTORM_AGENT_LANG", "python")
@@ -339,6 +341,14 @@ def _start_warmup() -> None:
     cmd = RECIPE_ENV.get("SANDSTORM_WARMUP_CMD")
     if not cmd:
         return
+    _warmup_ready = False
+    try:
+        timeout = float(RECIPE_ENV.get("SANDSTORM_WARMUP_TIMEOUT", "120"))
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout must be finite and positive")
+    except ValueError as e:
+        print(f"sandstorm: invalid warmup timeout: {e}", flush=True)
+        return
     print(f"sandstorm: starting warmup (lang={AGENT_LANG}): {cmd}", flush=True)
     try:
         _warmup_proc = subprocess.Popen(
@@ -348,6 +358,7 @@ def _start_warmup() -> None:
             stderr=subprocess.PIPE,
             bufsize=0,
             env=GUEST_ENV,
+            start_new_session=True,
         )
     except Exception as e:
         print(f"sandstorm: failed to spawn warmup: {e}", flush=True)
@@ -355,24 +366,31 @@ def _start_warmup() -> None:
 
     threading.Thread(target=_drain_stderr, args=(_warmup_proc,), daemon=True).start()
 
-    # Block on the ready handshake. Warmup may take seconds (Chromium
-    # launch, model load, etc.); the snapshot --boot-wait-secs flag
-    # gives this room to complete.
-    ready_line = _warmup_proc.stdout.readline()
-    if not ready_line:
-        rc = _warmup_proc.poll()
-        print(f"sandstorm: warmup exited before ready (rc={rc})", flush=True)
-        return
+    # Read only one byte after each readiness check: readline() can block
+    # forever after select notices an incomplete JSON line.
     try:
+        deadline = time.monotonic() + timeout
+        ready_line = bytearray()
+        while not ready_line.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([_warmup_proc.stdout], [], [], remaining)[0]:
+                raise TimeoutError(f"ready handshake exceeded {timeout:g} s")
+            chunk = os.read(_warmup_proc.stdout.fileno(), 1)
+            if not chunk:
+                raise ValueError("warmup exited before ready")
+            ready_line.extend(chunk)
         msg = json.loads(ready_line)
+        if not isinstance(msg, dict) or msg.get("ready") is not True:
+            raise ValueError("warmup did not send a ready object")
     except Exception as e:
-        print(f"sandstorm: warmup ready parse error: {e}, raw={ready_line!r}", flush=True)
+        print(f"sandstorm: warmup handshake failed: {e}", flush=True)
+        _kill_process_group(_warmup_proc, grace=0.1)
+        for stream in (_warmup_proc.stdin, _warmup_proc.stdout, _warmup_proc.stderr):
+            stream.close()
+        _warmup_proc = None
         return
-    if msg.get("ready"):
-        _warmup_ready = True
-        print("sandstorm: warmup ready", flush=True)
-    else:
-        print(f"sandstorm: warmup signalled: {msg}", flush=True)
+    _warmup_ready = True
+    print("sandstorm: warmup ready", flush=True)
 
 
 def _write_all(fd: int, data: bytes) -> None:
