@@ -81,6 +81,8 @@ class Sandbox:
         How long to wait for the sandbox to start, in seconds.
     memory_limit_mib:
         Memory ceiling for this sandbox, overriding the template's.
+    egress:
+        Network policy override at creation; omitted uses the master default.
     controller:
         Client for the master. Defaults to ``Controller()``.
 
@@ -99,6 +101,7 @@ class Sandbox:
         timeout: int = 30,
         start_timeout: float = 60.0,
         memory_limit_mib: Optional[int] = None,
+        egress: Optional[dict] = None,
         controller: Optional[Controller] = None,
     ) -> None:
         if template is None and tag is None:
@@ -114,6 +117,7 @@ class Sandbox:
             template=template,
             snapshot_tag=tag,
             memory_limit_mib=memory_limit_mib,
+            **({"egress": egress} if egress is not None else {}),
         )
         self._bind(controller, timeout, info)
         try:
@@ -152,6 +156,12 @@ class Sandbox:
                 f"sandstorm eval (exit {resp.get('exit_code')}): {resp['error']}"
             )
         return resp.get("result", "")
+
+    def set_egress(self, changes: dict) -> dict:
+        """Change named network policy fields; omitted fields keep their values."""
+        policy = self.controller.set_sandbox_egress(self.id, changes)
+        self.info = {**self.info, "egress": policy}
+        return policy
 
     def ping(self) -> dict:
         """Ask the master about this sandbox.
@@ -201,7 +211,13 @@ class Sandbox:
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        self.kill()
+        try:
+            self.kill()
+        except Exception:
+            if exc[0] is None:
+                raise
+            # A cleanup failure must not replace the error from the work
+            # inside the context. With no original error, still report it.
 
     # ----- internals ------------------------------------------------------
 

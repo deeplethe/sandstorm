@@ -3,7 +3,7 @@ import {
   type ControllerOptions,
   type CreateOptions,
 } from "./controller.js";
-import type { ExecResult, PingResult, SandboxInfo, SnapshotInfo } from "./types.js";
+import type { EgressPolicy, ExecResult, PingResult, SandboxInfo, SnapshotInfo } from "./types.js";
 
 /**
  * The master stops retrying a sandbox that has failed to start this many
@@ -44,6 +44,7 @@ export class Sandbox {
   // response carries it, and nothing can reach into the sandbox without it.
   private readonly token: string | undefined;
   private killed = false;
+  private killing: Promise<void> | undefined;
 
   constructor(controller: Controller, info: SandboxInfo) {
     this.controller = controller;
@@ -173,6 +174,13 @@ export class Sandbox {
     return r.result ?? "";
   }
 
+  /** Change named network policy fields, retaining fields omitted here. */
+  async setEgress(changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    const egress = await this.controller.setSandboxEgress(this.id, changes);
+    this.info = { ...this.info, egress };
+    return egress;
+  }
+
   /** Check the sandbox answers. See {@link PingResult}. */
   async ping(): Promise<PingResult> {
     return this.controller.pingSandbox(this.id, this.token);
@@ -198,8 +206,16 @@ export class Sandbox {
   /** Terminate the sandbox. Idempotent. */
   async kill(): Promise<void> {
     if (this.killed) return;
-    await this.controller.killSandbox(this.id);
-    this.killed = true;
+    if (!this.killing) {
+      this.killing = this.controller.killSandbox(this.id).then(() => {
+        this.killed = true;
+      }).finally(() => {
+        // A failed deletion may be retried. Concurrent callers observe
+        // the same request rather than racing a second DELETE against it.
+        this.killing = undefined;
+      });
+    }
+    await this.killing;
   }
 
   /** Convenience: create + run callback + kill. */
@@ -208,10 +224,16 @@ export class Sandbox {
     fn: (sb: Sandbox) => Promise<T>,
   ): Promise<T> {
     const sb = await Sandbox.create(options);
+    let result: T;
     try {
-      return await fn(sb);
-    } finally {
-      await sb.kill();
+      result = await fn(sb);
+    } catch (error) {
+      // Preserve the callback's failure if cleanup also fails. Successful
+      // work still reports a failed cleanup to its caller below.
+      await sb.kill().catch(() => undefined);
+      throw error;
     }
+    await sb.kill();
+    return result;
   }
 }

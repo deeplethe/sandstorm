@@ -1,5 +1,6 @@
 import type {
   BranchOptions,
+  EgressPolicy,
   EvalResult,
   ExecOptions,
   ExecResult,
@@ -104,6 +105,8 @@ export interface CreateOptions {
   volume?: string;
   /** Memory ceiling, overriding the template's. */
   memoryLimitMib?: number;
+  /** Override the default policy at creation. */
+  egress?: Partial<EgressPolicy>;
 }
 
 function createBody(options: CreateOptions): SpawnOptions {
@@ -119,6 +122,7 @@ function createBody(options: CreateOptions): SpawnOptions {
   if (options.memoryLimitMib !== undefined) {
     body.memory_limit_mib = options.memoryLimitMib;
   }
+  if (options.egress !== undefined) body.egress = options.egress;
   return body;
 }
 
@@ -364,6 +368,21 @@ export class Controller {
       undefined,
       sandboxToken,
     );
+  }
+
+  /** The network policy inherited by new sandboxes without an override. */
+  async getDefaultEgress(): Promise<EgressPolicy> {
+    return this.request<EgressPolicy>("GET", "/v1/egress");
+  }
+
+  /** Change only the named defaults; existing sandboxes keep their policy. */
+  async setDefaultEgress(changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    return this.request<EgressPolicy>("POST", "/v1/egress", changes);
+  }
+
+  /** Change only named fields of an existing sandbox's network policy. */
+  async setSandboxEgress(sandboxId: string, changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    return this.request<EgressPolicy>("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/egress`, changes);
   }
 
   // --- internals ----------------------------------------------------

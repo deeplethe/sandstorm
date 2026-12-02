@@ -140,6 +140,7 @@ class Controller:
         template: Optional[str] = None,
         snapshot_tag: Optional[str] = None,
         memory_limit_mib: Optional[int] = None,
+        egress: Optional[dict] = None,
     ) -> dict:
         """``POST /v1/sandboxes`` — one sandbox from a template or a tag.
 
@@ -155,6 +156,8 @@ class Controller:
             body["snapshot_tag"] = snapshot_tag
         if memory_limit_mib is not None:
             body["memory_limit_mib"] = memory_limit_mib
+        if egress is not None:
+            body["egress"] = egress
         return self._request("POST", "/v1/sandboxes", body)
 
     def spawn_sandboxes(
@@ -163,6 +166,7 @@ class Controller:
         n: int = 1,
         per_child_netns: bool = False,
         memory_limit_mib: Optional[int] = None,
+        egress: Optional[dict] = None,
     ) -> list[dict]:
         """``POST /v1/sandboxes`` — fork N children from a snapshot tag.
 
@@ -177,6 +181,8 @@ class Controller:
         }
         if memory_limit_mib is not None:
             body["memory_limit_mib"] = memory_limit_mib
+        if egress is not None:
+            body["egress"] = egress
         return self._request("POST", "/v1/sandboxes", body)
 
     def list_sandboxes(self) -> list[dict]:
@@ -272,6 +278,21 @@ class Controller:
             sandbox_token=sandbox_token,
         )
 
+    # --- network policy --------------------------------------------------
+
+    def get_default_egress(self) -> dict:
+        """Read the network policy used by new sandboxes without an override."""
+        return self._request("GET", "/v1/egress")
+
+    def set_default_egress(self, changes: dict) -> dict:
+        """Replace only the named policy fields, for future sandboxes."""
+        return self._request("POST", "/v1/egress", changes)
+
+    def set_sandbox_egress(self, sandbox_id: str, changes: dict) -> dict:
+        """Replace only named policy fields on an existing sandbox."""
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/egress", changes)
+
     # --- internals ------------------------------------------------
 
     def _command_timeout(self, timeout_secs: int) -> float:
@@ -314,6 +335,6 @@ class Controller:
             parsed: Any
             try:
                 parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 parsed = raw.decode(errors="replace")
             raise ControllerError(e.code, parsed, url) from e

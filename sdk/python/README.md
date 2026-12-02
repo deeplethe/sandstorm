@@ -123,3 +123,13 @@ Pre-alpha. Currently supports:
 Not yet:
 - `sandbox.files.read/write` — filesystem operations
 - Streaming output
+
+## Network policy
+
+Pass `egress={"internet": False, "allow": ["10.1.0.0/16"]}` when creating a
+`Sandbox`, or through `Controller.create_sandbox` / `spawn_sandboxes`, to
+override the master's default. `sandbox.set_egress({"allow": []})` clears
+the allow list while retaining fields omitted from the change. The
+controller also exposes `get_default_egress` and `set_default_egress`; a
+default change affects only subsequently created sandboxes. The master
+validates the IPv4/CIDR entries and applies policy changes on the node.

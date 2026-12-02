@@ -70,18 +70,20 @@ def main():
             if st not in (200, 201):
                 out.write(json.dumps({"template": template, "n": n, "error": f"{st} {sb}"}) + "\n")
                 continue
-            # The gateway port is known at placement; poll the gateway itself,
-            # which answers once the node has the sandbox up and the app listens.
-            while not sb.get("gateway_port"):
-                time.sleep(0.05)
-                _, sb = api.call("GET", f"/v1/sandboxes/{sb['id']}")
-            ok = answer(f"http://127.0.0.1:{sb['gateway_port']}/", sb["token"], time.time() + 120)
-            total = time.perf_counter() - t0
-            row = {"t": round(time.time(), 3), "template": template, "n": n, "id": sb["id"],
-                   "ok": ok, "accepted_s": round(accepted, 4), "create_to_answer_s": round(total, 4)}
-            out.write(json.dumps(row) + "\n")
-            print(template, n, "ok" if ok else "FAILED", f"{total * 1000:.0f} ms", flush=True)
-            api.call("DELETE", f"/v1/sandboxes/{sb['id']}")
+            # Gateway ports are assigned at placement. A missing port means
+            # exhaustion, not a state that another metadata read can fix.
+            try:
+                ok = bool(sb.get("gateway_port")) and answer(
+                    f"http://127.0.0.1:{sb['gateway_port']}/", sb["token"], time.time() + 120)
+                total = time.perf_counter() - t0
+                row = {"t": round(time.time(), 3), "template": template, "n": n, "id": sb["id"],
+                       "ok": ok, "accepted_s": round(accepted, 4), "create_to_answer_s": round(total, 4)}
+                if not sb.get("gateway_port"):
+                    row["error"] = "no gateway port was allocated"
+                out.write(json.dumps(row) + "\n")
+                print(template, n, "ok" if ok else "FAILED", f"{total * 1000:.0f} ms", flush=True)
+            finally:
+                api.call("DELETE", f"/v1/sandboxes/{sb['id']}")
             time.sleep(1.5)
 
 

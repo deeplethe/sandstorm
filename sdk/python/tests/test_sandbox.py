@@ -529,3 +529,30 @@ def test_templates_and_touch(master, controller):
     assert controller.list_templates() == ["python"]
     sb = controller.create_sandbox(template="python")
     assert controller.touch_sandbox(sb["id"])["tier"] == "hot"
+
+
+def test_context_preserves_work_error_when_cleanup_also_fails(controller, monkeypatch):
+    sb = Sandbox('py', controller=controller)
+    original = ValueError('work failed')
+
+    def failed_cleanup():
+        raise ControllerError(503, 'cleanup unavailable', 'http://test')
+
+    monkeypatch.setattr(sb, 'kill', failed_cleanup)
+    with pytest.raises(ValueError) as error:
+        with sb:
+            raise original
+    assert error.value is original
+
+
+def test_context_reports_cleanup_error_after_successful_work(controller, monkeypatch):
+    sb = Sandbox('py', controller=controller)
+
+    def failed_cleanup():
+        raise ControllerError(503, 'cleanup unavailable', 'http://test')
+
+    monkeypatch.setattr(sb, 'kill', failed_cleanup)
+    with pytest.raises(ControllerError) as error:
+        with sb:
+            pass
+    assert error.value.status == 503

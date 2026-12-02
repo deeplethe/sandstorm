@@ -4,6 +4,7 @@ import { createServer, type Server } from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gzipSync, deflateSync, brotliCompressSync } from "node:zlib";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { Controller, ControllerError } from "../src/controller.js";
 import { Sandbox } from "../src/sandbox.js";
@@ -55,6 +56,8 @@ describe("verifying a master under its own CA", () => {
   let caFile: string;
   let otherCaFile: string;
   let seen: Array<{ method?: string; url?: string; auth?: string; body: string }>;
+  let compression: "gzip" | "deflate" | "br" | "invalid" | undefined;
+  let acceptedEncoding: string | undefined;
   const envCa = process.env.SANDSTORM_CA;
 
   beforeAll(async () => {
@@ -74,14 +77,22 @@ describe("verifying a master under its own CA", () => {
         let body = "";
         req.on("data", (chunk) => (body += chunk));
         req.on("end", () => {
+          acceptedEncoding = req.headers["accept-encoding"];
           seen.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
           if (req.url === "/v1/snapshots") {
+            if (compression) {
+              const raw = Buffer.from(JSON.stringify([{ tag: "py" }]));
+              const body = compression === "gzip" ? gzipSync(raw) : compression === "deflate" ? deflateSync(raw) : compression === "br" ? brotliCompressSync(raw) : Buffer.from("broken gzip");
+              res.writeHead(200, { "content-type": "application/json", "content-encoding": compression === "invalid" ? "gzip" : compression });
+              res.end(body);
+              return;
+            }
             res.writeHead(200, { "content-type": "application/json" });
             res.end(JSON.stringify([{ tag: "py" }]));
           } else if (req.url === "/v1/sandboxes/sb-slow") {
             // Never answers: the client has to give up on its own.
           } else if (req.method === "DELETE") {
-            res.writeHead(204);
+            res.writeHead(204, compression ? { "content-encoding": compression } : {});
             res.end();
           } else {
             res.writeHead(404, { "content-type": "application/json" });
@@ -102,6 +113,7 @@ describe("verifying a master under its own CA", () => {
 
   beforeEach(() => {
     seen = [];
+    compression = undefined;
     delete process.env.SANDSTORM_CA;
   });
 
@@ -115,6 +127,17 @@ describe("verifying a master under its own CA", () => {
     const c = new Controller({ baseUrl, caFile, token: "api-token" });
     expect(await c.listSnapshots()).toEqual([{ tag: "py" }]);
     expect(seen[0]!.auth).toBe("Bearer api-token");
+  });
+
+  it.each(["gzip", "deflate", "br"] as const)("decodes %s through the private-CA transport", async (encoding) => {
+    compression = encoding;
+    expect(await new Controller({ baseUrl, caFile }).listSnapshots()).toEqual([{ tag: "py" }]);
+    expect(acceptedEncoding?.split(/,\s*/)).toContain(encoding);
+  });
+
+  it("rejects a corrupt compressed response without hanging", async () => {
+    compression = "invalid";
+    await expect(new Controller({ baseUrl, caFile }).listSnapshots()).rejects.toThrow(/header|compression|gzip/i);
   });
 
   it("takes SANDSTORM_CA from the environment", async () => {
@@ -192,6 +215,12 @@ describe("verifying a master under its own CA", () => {
   it("takes an empty 204", async () => {
     const c = new Controller({ baseUrl, caFile });
     await expect(c.killSandbox("sb-1")).resolves.toBeUndefined();
+    expect(seen[0]!.method).toBe("DELETE");
+  });
+
+  it("does not decompress an empty 204 with a content encoding", async () => {
+    compression = "gzip";
+    await expect(new Controller({ baseUrl, caFile }).killSandbox("sb-1")).resolves.toBeUndefined();
     expect(seen[0]!.method).toBe("DELETE");
   });
 

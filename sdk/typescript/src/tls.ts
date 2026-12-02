@@ -24,22 +24,38 @@ export function fetchWithCa(caFile: string): typeof fetch {
       agent = undefined;
       throw e;
     });
-    const { request } = await import("node:https");
+    const [{ request }, { createGunzip, createInflate, createBrotliDecompress }, { pipeline }] = await Promise.all([
+      import("node:https"), import("node:zlib"), import("node:stream"),
+    ]);
     const ready = await agent;
+    const requestedHeaders = new Headers(init?.headers);
+    if (!requestedHeaders.has("accept-encoding")) requestedHeaders.set("accept-encoding", "gzip, deflate, br");
+    const headers: Record<string, string> = {};
+    requestedHeaders.forEach((value, key) => { headers[key] = value; });
     return new Promise<Response>((resolve, reject) => {
       const req = request(
         String(input),
         {
           agent: ready,
           method: init?.method,
-          headers: init?.headers as Record<string, string> | undefined,
+          headers,
           signal: init?.signal ?? undefined,
         },
         (res) => {
           const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("error", reject);
-          res.on("end", () => {
+          // These responses never carry a body, even when a proxy attaches
+          // Content-Encoding. Feeding an empty stream to gzip would reject
+          // an otherwise successful DELETE with an unexpected EOF.
+          const noBody = init?.method?.toUpperCase() === "HEAD"
+            || res.statusCode === 204 || res.statusCode === 205 || res.statusCode === 304;
+          const encoding = noBody ? undefined : res.headers["content-encoding"]?.trim().toLowerCase();
+          const decoder = encoding === "gzip" ? createGunzip()
+            : encoding === "deflate" ? createInflate()
+            : encoding === "br" ? createBrotliDecompress() : undefined;
+          const source = decoder ?? res;
+          source.on("data", (chunk: Buffer) => chunks.push(chunk));
+          source.on("error", reject);
+          source.on("end", () => {
             const body = Buffer.concat(chunks);
             // A Response refuses a body, even an empty one, on a 204.
             resolve(
@@ -48,6 +64,9 @@ export function fetchWithCa(caFile: string): typeof fetch {
               }),
             );
           });
+          // pipeline propagates truncation/abort and decoder errors, and
+          // destroys both streams instead of leaving a request pending.
+          if (decoder) pipeline(res, decoder, (error) => { if (error) reject(error); });
         },
       );
       req.on("error", reject);

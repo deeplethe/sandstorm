@@ -341,8 +341,14 @@ UNITEOF
 # no token: the master brings the pairing code to it.
 if [ -n "$TOKEN" ]; then
   mkdir -p "$UNIT.d"
-  printf '[Service]\nEnvironment=SANDSTORM_NODE_TOKEN=%s\n' "$TOKEN" > "$UNIT.d/token.conf"
-  chmod 0600 "$UNIT.d/token.conf"
+  (
+    # Restrict a new file at creation and an existing file before writing
+    # the secret, rather than exposing it until a later chmod.
+    umask 077
+    touch "$UNIT.d/token.conf"
+    chmod 0600 "$UNIT.d/token.conf"
+    printf '[Service]\nEnvironment=SANDSTORM_NODE_TOKEN=%s\n' "$TOKEN" > "$UNIT.d/token.conf"
+  )
 fi
 
 systemctl daemon-reload
