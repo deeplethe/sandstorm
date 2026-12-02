@@ -201,7 +201,13 @@ class Sandbox:
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        self.kill()
+        try:
+            self.kill()
+        except Exception:
+            if exc[0] is None:
+                raise
+            # A cleanup failure must not replace the error from the work
+            # inside the context. With no original error, still report it.
 
     # ----- internals ------------------------------------------------------
 

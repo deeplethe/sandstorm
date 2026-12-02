@@ -208,10 +208,16 @@ export class Sandbox {
     fn: (sb: Sandbox) => Promise<T>,
   ): Promise<T> {
     const sb = await Sandbox.create(options);
+    let result: T;
     try {
-      return await fn(sb);
-    } finally {
-      await sb.kill();
+      result = await fn(sb);
+    } catch (error) {
+      // Preserve the callback's failure if cleanup also fails. Successful
+      // work still reports a failed cleanup to its caller below.
+      await sb.kill().catch(() => undefined);
+      throw error;
     }
+    await sb.kill();
+    return result;
   }
 }
