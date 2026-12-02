@@ -24,6 +24,7 @@ export {
   SANDBOX_TOKEN_HEADER,
   type ControllerOptions,
   type CreateOptions,
+  type SandboxListOptions,
 } from "./controller.js";
 export { Sandbox } from "./sandbox.js";
 export type {

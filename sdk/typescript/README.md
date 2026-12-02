@@ -167,3 +167,10 @@ Mock fetch by passing your own implementation to the `Controller` constructor (s
 ## License
 
 Apache-2.0.
+
+### Querying a large fleet
+
+`controller.listSandboxes({ tier: "snapshot", nodeId: "node-a", query: "worker",
+failing: true, limit: 50, offset: 0 })` filters and pages on the master before
+transferring results. `query` matches an id or template name. Calling
+`listSandboxes()` without options retains the full-list behavior.

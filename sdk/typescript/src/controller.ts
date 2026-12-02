@@ -122,6 +122,17 @@ function createBody(options: CreateOptions): SpawnOptions {
   return body;
 }
 
+/** Filters and pagination applied by the master before sending the list. */
+export interface SandboxListOptions {
+  tier?: Tier;
+  nodeId?: string;
+  /** Match part of a sandbox id or template name. */
+  query?: string;
+  failing?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
 /**
  * Client for a Sandstorm master's REST API.
  *
@@ -241,8 +252,16 @@ export class Controller {
     return this.request<SandboxInfo[]>("POST", "/v1/sandboxes", body);
   }
 
-  async listSandboxes(): Promise<SandboxInfo[]> {
-    return this.request<SandboxInfo[]>("GET", "/v1/sandboxes");
+  async listSandboxes(options: SandboxListOptions = {}): Promise<SandboxInfo[]> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries({
+      tier: options.tier, node: options.nodeId, q: options.query,
+      failing: options.failing, limit: options.limit, offset: options.offset,
+    })) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    const query = params.toString();
+    return this.request<SandboxInfo[]>("GET", "/v1/sandboxes" + (query ? `?${query}` : ""));
   }
 
   /** Read a sandbox, optionally shortening the controller's request timeout. */

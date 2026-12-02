@@ -179,9 +179,26 @@ class Controller:
             body["memory_limit_mib"] = memory_limit_mib
         return self._request("POST", "/v1/sandboxes", body)
 
-    def list_sandboxes(self) -> list[dict]:
-        """``GET /v1/sandboxes`` — every live sandbox the daemon tracks."""
-        return self._request("GET", "/v1/sandboxes")
+    def list_sandboxes(
+        self, *, tier: Optional[str] = None, node_id: Optional[str] = None,
+        query: Optional[str] = None, failing: Optional[bool] = None,
+        limit: Optional[int] = None, offset: Optional[int] = None,
+    ) -> list[dict]:
+        """List sandboxes, optionally filtering and paging on the master.
+
+        With no arguments this returns the full list as before. ``query``
+        matches an id or template name; ``failing`` selects rows with errors.
+        ``limit`` and ``offset`` avoid transferring the entire fleet.
+        """
+        params = {
+            key: value for key, value in {
+                "tier": tier, "node": node_id, "q": query,
+                "failing": str(failing).lower() if failing is not None else None,
+                "limit": limit, "offset": offset,
+            }.items() if value is not None
+        }
+        suffix = "?" + urllib.parse.urlencode(params) if params else ""
+        return self._request("GET", "/v1/sandboxes" + suffix)
 
     def get_sandbox(self, sandbox_id: str, *, timeout: Optional[float] = None) -> dict:
         """``GET /v1/sandboxes/:id`` — one sandbox's metadata.

@@ -529,3 +529,21 @@ def test_templates_and_touch(master, controller):
     assert controller.list_templates() == ["python"]
     sb = controller.create_sandbox(template="python")
     assert controller.touch_sandbox(sb["id"])["tier"] == "hot"
+
+
+@pytest.mark.parametrize('options, expected', [
+    ({}, {}),
+    ({'tier': 'frozen', 'node_id': 'node-a', 'query': 'worker & + space', 'failing': True, 'limit': 20, 'offset': 40},
+     {'tier': ['frozen'], 'node': ['node-a'], 'q': ['worker & + space'], 'failing': ['true'], 'limit': ['20'], 'offset': ['40']}),
+    ({'failing': False, 'limit': 0, 'offset': 0}, {'failing': ['false'], 'limit': ['0'], 'offset': ['0']}),
+])
+def test_list_sandboxes_sends_server_filters_without_losing_false_or_zero(master, controller, options, expected):
+    from urllib.parse import urlsplit, parse_qs
+
+    master.answer = lambda method, path, body, headers: (200, [{'id': 'selected'}])
+    assert controller.list_sandboxes(**options) == [{'id': 'selected'}]
+    path = master.requests[-1][1]
+    assert urlsplit(path).path == '/v1/sandboxes'
+    assert parse_qs(urlsplit(path).query) == expected
+    if not options:
+        assert path == '/v1/sandboxes'
