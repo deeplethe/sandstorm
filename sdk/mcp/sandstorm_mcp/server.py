@@ -338,8 +338,8 @@ def wait_for_text(
         raise ValueError("marker must not contain a NUL byte")
     if not math.isfinite(timeout_secs) or timeout_secs < 0:
         raise ValueError("timeout_secs must be finite and non-negative")
-    if poll_interval_ms <= 0:
-        raise ValueError("poll_interval_ms must be positive")
+    if not math.isfinite(poll_interval_ms) or poll_interval_ms < 0:
+        raise ValueError("poll_interval_ms must be finite and non-negative")
     last_excerpt = ""
     started = time.monotonic()
     deadline = started + timeout_secs

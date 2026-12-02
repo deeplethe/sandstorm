@@ -48,7 +48,8 @@ def test_sleep_uses_only_remaining_budget(monkeypatch, clock):
 
 @pytest.mark.parametrize("kwargs", [
     {"timeout_secs": float("nan")}, {"timeout_secs": float("inf")},
-    {"timeout_secs": -1}, {"poll_interval_ms": 0}, {"poll_interval_ms": -1},
+    {"timeout_secs": -1}, {"poll_interval_ms": float("nan")},
+    {"poll_interval_ms": float("inf")}, {"poll_interval_ms": -1},
 ])
 def test_invalid_budgets_fail_before_sending_requests(kwargs):
     with pytest.raises(ValueError):
