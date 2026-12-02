@@ -599,3 +599,24 @@ def test_redirects_cannot_forward_master_or_sandbox_credentials(status):
         for server in (origin, target):
             server.shutdown()
             server.server_close()
+
+
+
+def test_controller_forwards_placement_and_attachment_options(master, controller):
+    controller.create_sandbox(
+        template='python', memory_limit_mib=256, sandbox_id='worker',
+        node_id='node-a', pool='gpu', backend='gvisor', port=9000, volume='data',
+    )
+    assert master.seen('POST', '/v1/sandboxes')[0][2] == {
+        'template': 'python', 'memory_limit_mib': 256, 'id': 'worker',
+        'node_id': 'node-a', 'pool': 'gpu', 'backend': 'gvisor', 'port': 9000, 'volume': 'data',
+    }
+
+
+def test_sandbox_forwards_placement_without_losing_readiness_or_token(master, controller):
+    sb = Sandbox('python', controller=controller, node_id='node-a', backend='gvisor', port=9000, volume='data')
+    assert master.seen('POST', '/v1/sandboxes')[0][2] == {
+        'template': 'python', 'node_id': 'node-a', 'backend': 'gvisor', 'port': 9000, 'volume': 'data',
+    }
+    assert sb.info['ip'] == '10.86.0.2'
+    assert sb.token == 'token-1'

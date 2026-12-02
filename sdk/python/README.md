@@ -133,3 +133,17 @@ the allow list while retaining fields omitted from the change. The
 controller also exposes `get_default_egress` and `set_default_egress`; a
 default change affects only subsequently created sandboxes. The master
 validates the IPv4/CIDR entries and applies policy changes on the node.
+
+### Placement and attachments
+
+`Sandbox` and `Controller.create_sandbox` accept `node_id` or `pool` to
+constrain placement, `backend="gvisor"` or `"firecracker"` for a template,
+`port` for the gateway's default destination, `volume` for a named volume,
+and `sandbox_id` for a caller-chosen id. Omitted options keep the master's
+existing defaults; the master validates compatibility and capacity.
+
+```python
+with Sandbox("python", node_id="node-a", backend="gvisor", port=9000,
+             volume="workspace") as sb:
+    print(sb.commands.run("pwd").stdout)
+```

@@ -102,6 +102,12 @@ class Sandbox:
         start_timeout: float = 60.0,
         memory_limit_mib: Optional[int] = None,
         egress: Optional[dict] = None,
+        sandbox_id: Optional[str] = None,
+        pool: Optional[str] = None,
+        node_id: Optional[str] = None,
+        backend: Optional[str] = None,
+        port: Optional[int] = None,
+        volume: Optional[str] = None,
         controller: Optional[Controller] = None,
     ) -> None:
         if template is None and tag is None:
@@ -118,6 +124,12 @@ class Sandbox:
             snapshot_tag=tag,
             memory_limit_mib=memory_limit_mib,
             **({"egress": egress} if egress is not None else {}),
+            sandbox_id=sandbox_id,
+            pool=pool,
+            node_id=node_id,
+            backend=backend,
+            port=port,
+            volume=volume,
         )
         self._bind(controller, timeout, info)
         try:
