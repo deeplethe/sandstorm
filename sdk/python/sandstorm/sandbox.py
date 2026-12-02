@@ -99,6 +99,12 @@ class Sandbox:
         timeout: int = 30,
         start_timeout: float = 60.0,
         memory_limit_mib: Optional[int] = None,
+        sandbox_id: Optional[str] = None,
+        pool: Optional[str] = None,
+        node_id: Optional[str] = None,
+        backend: Optional[str] = None,
+        port: Optional[int] = None,
+        volume: Optional[str] = None,
         controller: Optional[Controller] = None,
     ) -> None:
         if template is None and tag is None:
@@ -114,6 +120,12 @@ class Sandbox:
             template=template,
             snapshot_tag=tag,
             memory_limit_mib=memory_limit_mib,
+            sandbox_id=sandbox_id,
+            pool=pool,
+            node_id=node_id,
+            backend=backend,
+            port=port,
+            volume=volume,
         )
         self._bind(controller, timeout, info)
         try:

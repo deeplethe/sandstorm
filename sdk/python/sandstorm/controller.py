@@ -140,6 +140,13 @@ class Controller:
         template: Optional[str] = None,
         snapshot_tag: Optional[str] = None,
         memory_limit_mib: Optional[int] = None,
+        *,
+        sandbox_id: Optional[str] = None,
+        pool: Optional[str] = None,
+        node_id: Optional[str] = None,
+        backend: Optional[str] = None,
+        port: Optional[int] = None,
+        volume: Optional[str] = None,
     ) -> dict:
         """``POST /v1/sandboxes`` — one sandbox from a template or a tag.
 
@@ -155,6 +162,12 @@ class Controller:
             body["snapshot_tag"] = snapshot_tag
         if memory_limit_mib is not None:
             body["memory_limit_mib"] = memory_limit_mib
+        for key, value in {
+            "id": sandbox_id, "pool": pool, "node_id": node_id,
+            "backend": backend, "port": port, "volume": volume,
+        }.items():
+            if value is not None:
+                body[key] = value
         return self._request("POST", "/v1/sandboxes", body)
 
     def spawn_sandboxes(
