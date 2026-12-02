@@ -411,7 +411,8 @@ def run(args) -> dict:
             if stop.is_set():
                 break
             gate.release()
-            time.sleep(interval)
+            if stop.wait(interval):
+                break
         # Unblock anyone still waiting so the pool can drain.
         for _ in range(args.concurrency):
             gate.release()
