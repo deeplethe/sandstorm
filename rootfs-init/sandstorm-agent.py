@@ -148,10 +148,6 @@ def _start_app() -> None:
         k, _, v = kv.partition("=")
         env[k] = v
     args = app["args"]
-    exe = _which(args[0], env.get("PATH", _DEFAULT_PATH))
-    if exe is None:
-        print(f"sandstorm: could not start the template's program: {args[0]} not found", flush=True)
-        return
     out = "/dev/console" if os.path.exists("/dev/console") else "/dev/null"
     actions = [
         (os.POSIX_SPAWN_OPEN, 0, "/dev/null", os.O_RDONLY, 0),
@@ -162,6 +158,12 @@ def _start_app() -> None:
     here = os.getcwd()
     try:
         os.chdir(app.get("cwd") or "/")
+        # Relative PATH entries, including an empty entry, are relative to
+        # the application's working directory rather than PID 1's.
+        exe = _which(args[0], env.get("PATH", _DEFAULT_PATH))
+        if exe is None:
+            print(f"sandstorm: could not start the template's program: {args[0]} not found", flush=True)
+            return
         pid = os.posix_spawn(exe, args, env, file_actions=actions, setsid=True)
         print(f"sandstorm: started the template's program, pid {pid}", flush=True)
     except Exception as e:
