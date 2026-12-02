@@ -265,7 +265,7 @@ def readiness_clock(monkeypatch):
 def test_ready_response_after_deadline_is_rejected(
     master, controller, readiness_clock, monkeypatch, create
 ):
-    urlopen = urllib.request.urlopen
+    urlopen = controller._opener.open
 
     def late_status(request, **kwargs):
         reply = urlopen(request, **kwargs)
@@ -273,7 +273,7 @@ def test_ready_response_after_deadline_is_rejected(
             readiness_clock.now = 0.2
         return reply
 
-    monkeypatch.setattr(urllib.request, "urlopen", late_status)
+    monkeypatch.setattr(controller._opener, "open", late_status)
     existing = controller.create_sandbox(template="py")
     if create:
         with pytest.raises(RuntimeError, match="did not start"):
@@ -293,7 +293,7 @@ def test_status_requests_and_backoff_use_remaining_budget(
 ):
     master.reports_until_running = None
     controller.timeout = 0.09
-    urlopen = urllib.request.urlopen
+    urlopen = controller._opener.open
     status_timeouts = []
 
     def observe_status(request, **kwargs):
@@ -301,7 +301,7 @@ def test_status_requests_and_backoff_use_remaining_budget(
             status_timeouts.append(kwargs["timeout"])
         return urlopen(request, **kwargs)
 
-    monkeypatch.setattr(urllib.request, "urlopen", observe_status)
+    monkeypatch.setattr(controller._opener, "open", observe_status)
     with pytest.raises(RuntimeError, match="did not start"):
         Sandbox("py", controller=controller, start_timeout=0.12)
 
@@ -315,7 +315,7 @@ def test_transport_timeout_is_reported_as_start_timeout_only_at_deadline(
     master, controller, readiness_clock, monkeypatch, controller_timeout
 ):
     controller.timeout = controller_timeout
-    urlopen = urllib.request.urlopen
+    urlopen = controller._opener.open
 
     def time_out(request, **kwargs):
         if request.get_method() == "GET":
@@ -323,7 +323,7 @@ def test_transport_timeout_is_reported_as_start_timeout_only_at_deadline(
             raise urllib.error.URLError(socket.timeout("timed out"))
         return urlopen(request, **kwargs)
 
-    monkeypatch.setattr(urllib.request, "urlopen", time_out)
+    monkeypatch.setattr(controller._opener, "open", time_out)
     if controller_timeout < 0.1:
         with pytest.raises(urllib.error.URLError, match="timed out"):
             Sandbox("py", controller=controller, start_timeout=0.1)
@@ -556,3 +556,46 @@ def test_context_reports_cleanup_error_after_successful_work(controller, monkeyp
         with sb:
             pass
     assert error.value.status == 503
+
+
+
+@pytest.mark.parametrize('status', [301, 302, 303, 307, 308])
+def test_redirects_cannot_forward_master_or_sandbox_credentials(status):
+    received = []
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    target = ThreadingHTTPServer(('127.0.0.1', 0), Target)
+    location = f'http://127.0.0.1:{target.server_port}/stolen'
+
+    class Redirect(Target):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header('Location', location)
+            self.end_headers()
+
+        do_POST = do_GET
+
+    origin = ThreadingHTTPServer(('127.0.0.1', 0), Redirect)
+    for server in (target, origin):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        controller = Controller(base_url=f'http://127.0.0.1:{origin.server_port}', token='api-secret')
+        with pytest.raises(ControllerError) as error:
+            controller.exec_command('a', ['true'], sandbox_token='sandbox-secret')
+        assert error.value.status == status
+        assert received == []
+    finally:
+        for server in (origin, target):
+            server.shutdown()
+            server.server_close()
