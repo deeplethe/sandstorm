@@ -44,6 +44,13 @@ _BRANCH_TIMEOUT = 185.0
 SANDBOX_TOKEN_HEADER = "X-Sandstorm-Sandbox-Token"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Both the API bearer and sandbox token belong to this master.
+        # urllib otherwise copies these headers to redirected hosts.
+        return None
+
+
 class ControllerError(RuntimeError):
     """Raised on non-2xx responses from the master.
 
@@ -115,6 +122,9 @@ class Controller:
             # to it, which is what we want: the master's CA is the only
             # issuer that should be able to sign for it.
             self._ssl_context = ssl.create_default_context(cafile=self.ca_file)
+        self._opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=self._ssl_context),
+        )
 
     # --- templates ------------------------------------------------
 
@@ -141,6 +151,13 @@ class Controller:
         snapshot_tag: Optional[str] = None,
         memory_limit_mib: Optional[int] = None,
         egress: Optional[dict] = None,
+        *,
+        sandbox_id: Optional[str] = None,
+        pool: Optional[str] = None,
+        node_id: Optional[str] = None,
+        backend: Optional[str] = None,
+        port: Optional[int] = None,
+        volume: Optional[str] = None,
     ) -> dict:
         """``POST /v1/sandboxes`` — one sandbox from a template or a tag.
 
@@ -158,6 +175,12 @@ class Controller:
             body["memory_limit_mib"] = memory_limit_mib
         if egress is not None:
             body["egress"] = egress
+        for key, value in {
+            "id": sandbox_id, "pool": pool, "node_id": node_id,
+            "backend": backend, "port": port, "volume": volume,
+        }.items():
+            if value is not None:
+                body[key] = value
         return self._request("POST", "/v1/sandboxes", body)
 
     def spawn_sandboxes(
@@ -185,9 +208,26 @@ class Controller:
             body["egress"] = egress
         return self._request("POST", "/v1/sandboxes", body)
 
-    def list_sandboxes(self) -> list[dict]:
-        """``GET /v1/sandboxes`` — every live sandbox the daemon tracks."""
-        return self._request("GET", "/v1/sandboxes")
+    def list_sandboxes(
+        self, *, tier: Optional[str] = None, node_id: Optional[str] = None,
+        query: Optional[str] = None, failing: Optional[bool] = None,
+        limit: Optional[int] = None, offset: Optional[int] = None,
+    ) -> list[dict]:
+        """List sandboxes, optionally filtering and paging on the master.
+
+        With no arguments this returns the full list as before. ``query``
+        matches an id or template name; ``failing`` selects rows with errors.
+        ``limit`` and ``offset`` avoid transferring the entire fleet.
+        """
+        params = {
+            key: value for key, value in {
+                "tier": tier, "node": node_id, "q": query,
+                "failing": str(failing).lower() if failing is not None else None,
+                "limit": limit, "offset": offset,
+            }.items() if value is not None
+        }
+        suffix = "?" + urllib.parse.urlencode(params) if params else ""
+        return self._request("GET", "/v1/sandboxes" + suffix)
 
     def get_sandbox(self, sandbox_id: str, *, timeout: Optional[float] = None) -> dict:
         """``GET /v1/sandboxes/:id`` — one sandbox's metadata.
@@ -222,6 +262,20 @@ class Controller:
             {"tag": tag},
             timeout=max(self.timeout, _BRANCH_TIMEOUT),
         )
+
+    def set_sandbox_tier(self, sandbox_id: str, tier: str) -> dict:
+        """Request ``hot``, ``frozen``, ``snapshot`` or ``detached``.
+
+        The response records desired state; the node performs the transition
+        asynchronously. The master validates the requested tier.
+        """
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/tier", {"tier": tier})
+
+    def retry_sandbox(self, sandbox_id: str) -> dict:
+        """Clear a failed sandbox's quarantine so its node can try again."""
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/retry")
 
     def exec_command(
         self,
@@ -322,9 +376,8 @@ class Controller:
             headers[SANDBOX_TOKEN_HEADER] = sandbox_token
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(
+            with self._opener.open(
                 req, timeout=self.timeout if timeout is None else timeout,
-                context=self._ssl_context,
             ) as resp:
                 raw = resp.read()
                 if not raw:

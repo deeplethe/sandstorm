@@ -213,6 +213,65 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 b.close()
                 handler.join(5)
 
+    def test_partial_input_does_not_hold_an_exited_process_open(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        b.sendall((json.dumps({"action": "stream", "args": [sys.executable, "-c", "import time; time.sleep(.2)"], "pty": False}) + "\n").encode())
+        try:
+            started, leftover = self._read_json_line(b)
+            self.assertEqual(started.get("stream"), "started")
+            b.sendall(b'{"in":')
+            message, _ = self._read_json_line(b, leftover)
+            self.assertEqual(message, {"exit_code": 0})
+            handler.join(2)
+            self.assertFalse(handler.is_alive(), "partial client JSON blocked session cleanup")
+        finally:
+            b.close()
+            handler.join(5)
+
+    def test_multiple_normal_requests_share_one_connection(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        commands = [
+            {"action": "ping"},
+            {"action": "exec", "args": [sys.executable, "-c", "print('second reply')"]},
+            {"action": "ping"},
+        ]
+        b.sendall("".join(json.dumps(command) + "\n" for command in commands).encode())
+        try:
+            first, leftover = self._read_json_line(b)
+            second, leftover = self._read_json_line(b, leftover)
+            third, _ = self._read_json_line(b, leftover)
+            self.assertTrue(first["pong"])
+            self.assertEqual(second["stdout"], "second reply\n")
+            self.assertEqual(second["exit_code"], 0)
+            self.assertTrue(third["pong"])
+        finally:
+            b.close()
+            handler.join(2)
+        self.assertFalse(handler.is_alive())
+
+    def test_non_object_input_does_not_end_the_stream(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        command = {"action": "stream", "args": [sys.executable, "-c", "print(input())"], "pty": False}
+        frames = [command, None, [], 123, "invalid", {"in": "still alive\n"}]
+        b.sendall("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+        output = ""
+        leftover = b""
+        try:
+            while True:
+                message, leftover = self._read_json_line(b, leftover)
+                self.assertIsNotNone(message)
+                output += message.get("out", "")
+                if "exit_code" in message:
+                    self.assertEqual(message["exit_code"], 0)
+                    break
+            self.assertEqual(output, "still alive\n")
+        finally:
+            b.close()
+            handler.join(5)
+
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
 

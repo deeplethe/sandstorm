@@ -133,3 +133,41 @@ the allow list while retaining fields omitted from the change. The
 controller also exposes `get_default_egress` and `set_default_egress`; a
 default change affects only subsequently created sandboxes. The master
 validates the IPv4/CIDR entries and applies policy changes on the node.
+
+### Placement and attachments
+
+`Sandbox` and `Controller.create_sandbox` accept `node_id` or `pool` to
+constrain placement, `backend="gvisor"` or `"firecracker"` for a template,
+`port` for the gateway's default destination, `volume` for a named volume,
+and `sandbox_id` for a caller-chosen id. Omitted options keep the master's
+existing defaults; the master validates compatibility and capacity.
+
+```python
+with Sandbox("python", node_id="node-a", backend="gvisor", port=9000,
+             volume="workspace") as sb:
+    print(sb.commands.run("pwd").stdout)
+```
+
+### Controlling lifecycle and retrying failed starts
+
+`sb.set_tier("frozen")`, `sb.set_tier("snapshot")`, and
+`sb.set_tier("detached")` request the corresponding lifecycle tier.
+`sb.touch()` marks the sandbox used and requests a return to hot. These
+operations update the desired state; the node carries out the transition
+asynchronously, and the sandbox's access token is retained.
+
+For sandboxes managed directly, use `Controller.set_sandbox_tier(id, tier)`.
+After correcting the cause of a quarantined start, call
+`Controller.retry_sandbox(id)` to clear the failure and allow another attempt.
+
+### Querying a large fleet
+
+Filter and page on the master to avoid downloading every sandbox:
+
+```python
+page = master.list_sandboxes(tier="snapshot", node_id="node-a",
+                             query="worker", failing=True, limit=50, offset=0)
+```
+
+`query` matches the id or template name. Omit all options to retain the
+original full-list behavior. Advance `offset` to request another page.

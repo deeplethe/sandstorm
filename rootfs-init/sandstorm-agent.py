@@ -3,8 +3,8 @@
 commands from the host via TCP on port 8888.
 
 Protocol: each request is one JSON object terminated by '\n'. Response is
-one JSON object terminated by '\n'. Multiple requests on one connection
-are allowed.
+one JSON object terminated by '\n'. Multiple non-stream requests may share
+a connection. A stream owns its connection until the process exits.
 
 Actions:
   {"action": "ping"}
@@ -506,6 +506,12 @@ class BufferedLineReader:
         del self._buf[: nl + 1]
         return line
 
+    def receive(self) -> bool:
+        """Buffer one socket read; do not wait for the rest of a JSON line."""
+        chunk = self._conn.recv(4096)
+        self._buf.extend(chunk)
+        return bool(chunk)
+
 
 def _recv_line(conn: socket.socket) -> bytes:
     buf = bytearray()
@@ -523,12 +529,11 @@ def _send_json(conn: socket.socket, obj) -> None:
     conn.sendall((json.dumps(obj) + "\n").encode())
 
 
-def handle(conn: socket.socket, addr) -> None:
+def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> bool:
     try:
-        line_reader = BufferedLineReader(conn)
         line = line_reader.readline()
         if not line:
-            return
+            return False
         cmd = json.loads(line)
         action = cmd.get("action")
 
@@ -744,13 +749,21 @@ def handle(conn: socket.socket, addr) -> None:
                         r, _, _ = select.select([conn], [], [], 0.5)
                         if not r:
                             continue  # No data; loop re-checks reader_done.
-                        line = line_reader.readline()
+                        # Readability promises bytes, not a complete JSON
+                        # line. Keep checking reader_done between fragments.
+                        if not line_reader.receive():
+                            break
+                        line = line_reader.try_readline()
+                        if line is None:
+                            continue
                     if not line:
                         break
                     try:
                         msg = json.loads(line)
                     except json.JSONDecodeError:
                         continue  # Skip malformed input, don't kill session.
+                    if not isinstance(msg, dict):
+                        continue  # Valid JSON is not necessarily a command.
                     action_in = msg.get("action")
                     if action_in == "stop":
                         _kill_process_group(proc)
@@ -789,6 +802,9 @@ def handle(conn: socket.socket, addr) -> None:
 
         else:
             _send_json(conn, {"error": f"unknown action: {action}", "exit_code": 1})
+        # A stream owns its connection until the process exits. Ordinary
+        # request/reply actions can reuse the same buffered connection.
+        return action != "stream"
 
     except Exception as e:
         try:
@@ -801,6 +817,14 @@ def handle(conn: socket.socket, addr) -> None:
                 },
             )
         except OSError:
+            pass
+        return False
+
+
+def handle(conn: socket.socket, addr) -> None:
+    try:
+        reader = BufferedLineReader(conn)
+        while _handle_request(conn, reader):
             pass
     finally:
         try:

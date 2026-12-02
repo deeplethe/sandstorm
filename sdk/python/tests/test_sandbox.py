@@ -91,6 +91,15 @@ class FakeMaster:
             del self.sandboxes[sandbox_id]
             return 204, None
         if parts[2] == "touch":
+            sb["tier"] = "hot"
+            return 200, self.view(sb)
+        if parts[2] == "tier":
+            if body["tier"] not in ("hot", "frozen", "snapshot", "detached"):
+                return 400, {"error": "invalid tier"}
+            sb["tier"] = body["tier"]
+            return 200, self.view(sb)
+        if parts[2] == "retry":
+            self.error_attempts = 0
             return 200, self.view(sb)
         if parts[2] == "branch":
             return 201, {"tag": body["tag"], "from_sandbox": sandbox_id}
@@ -265,7 +274,7 @@ def readiness_clock(monkeypatch):
 def test_ready_response_after_deadline_is_rejected(
     master, controller, readiness_clock, monkeypatch, create
 ):
-    urlopen = urllib.request.urlopen
+    urlopen = controller._opener.open
 
     def late_status(request, **kwargs):
         reply = urlopen(request, **kwargs)
@@ -273,7 +282,7 @@ def test_ready_response_after_deadline_is_rejected(
             readiness_clock.now = 0.2
         return reply
 
-    monkeypatch.setattr(urllib.request, "urlopen", late_status)
+    monkeypatch.setattr(controller._opener, "open", late_status)
     existing = controller.create_sandbox(template="py")
     if create:
         with pytest.raises(RuntimeError, match="did not start"):
@@ -293,7 +302,7 @@ def test_status_requests_and_backoff_use_remaining_budget(
 ):
     master.reports_until_running = None
     controller.timeout = 0.09
-    urlopen = urllib.request.urlopen
+    urlopen = controller._opener.open
     status_timeouts = []
 
     def observe_status(request, **kwargs):
@@ -301,7 +310,7 @@ def test_status_requests_and_backoff_use_remaining_budget(
             status_timeouts.append(kwargs["timeout"])
         return urlopen(request, **kwargs)
 
-    monkeypatch.setattr(urllib.request, "urlopen", observe_status)
+    monkeypatch.setattr(controller._opener, "open", observe_status)
     with pytest.raises(RuntimeError, match="did not start"):
         Sandbox("py", controller=controller, start_timeout=0.12)
 
@@ -315,7 +324,7 @@ def test_transport_timeout_is_reported_as_start_timeout_only_at_deadline(
     master, controller, readiness_clock, monkeypatch, controller_timeout
 ):
     controller.timeout = controller_timeout
-    urlopen = urllib.request.urlopen
+    urlopen = controller._opener.open
 
     def time_out(request, **kwargs):
         if request.get_method() == "GET":
@@ -323,7 +332,7 @@ def test_transport_timeout_is_reported_as_start_timeout_only_at_deadline(
             raise urllib.error.URLError(socket.timeout("timed out"))
         return urlopen(request, **kwargs)
 
-    monkeypatch.setattr(urllib.request, "urlopen", time_out)
+    monkeypatch.setattr(controller._opener, "open", time_out)
     if controller_timeout < 0.1:
         with pytest.raises(urllib.error.URLError, match="timed out"):
             Sandbox("py", controller=controller, start_timeout=0.1)
@@ -556,3 +565,124 @@ def test_context_reports_cleanup_error_after_successful_work(controller, monkeyp
         with sb:
             pass
     assert error.value.status == 503
+
+
+
+@pytest.mark.parametrize('status', [301, 302, 303, 307, 308])
+def test_redirects_cannot_forward_master_or_sandbox_credentials(status):
+    received = []
+
+    class Target(BaseHTTPRequestHandler):
+        def do_GET(self):
+            received.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{}')
+
+        do_POST = do_GET
+
+        def log_message(self, *args):
+            pass
+
+    target = ThreadingHTTPServer(('127.0.0.1', 0), Target)
+    location = f'http://127.0.0.1:{target.server_port}/stolen'
+
+    class Redirect(Target):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header('Location', location)
+            self.end_headers()
+
+        do_POST = do_GET
+
+    origin = ThreadingHTTPServer(('127.0.0.1', 0), Redirect)
+    for server in (target, origin):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        controller = Controller(base_url=f'http://127.0.0.1:{origin.server_port}', token='api-secret')
+        with pytest.raises(ControllerError) as error:
+            controller.exec_command('a', ['true'], sandbox_token='sandbox-secret')
+        assert error.value.status == status
+        assert received == []
+    finally:
+        for server in (origin, target):
+            server.shutdown()
+            server.server_close()
+
+
+
+def test_controller_forwards_placement_and_attachment_options(master, controller):
+    controller.create_sandbox(
+        template='python', memory_limit_mib=256, sandbox_id='worker',
+        node_id='node-a', pool='gpu', backend='gvisor', port=9000, volume='data',
+    )
+    assert master.seen('POST', '/v1/sandboxes')[0][2] == {
+        'template': 'python', 'memory_limit_mib': 256, 'id': 'worker',
+        'node_id': 'node-a', 'pool': 'gpu', 'backend': 'gvisor', 'port': 9000, 'volume': 'data',
+    }
+
+
+def test_sandbox_forwards_placement_without_losing_readiness_or_token(master, controller):
+    sb = Sandbox('python', controller=controller, node_id='node-a', backend='gvisor', port=9000, volume='data')
+    assert master.seen('POST', '/v1/sandboxes')[0][2] == {
+        'template': 'python', 'node_id': 'node-a', 'backend': 'gvisor', 'port': 9000, 'volume': 'data',
+    }
+    assert sb.info['ip'] == '10.86.0.2'
+    assert sb.token == 'token-1'
+
+
+
+def test_tier_control_and_touch_preserve_the_sandbox_token(master, controller):
+    sb = Sandbox('python', controller=controller)
+    sb.set_tier('snapshot')
+    assert sb.info['tier'] == 'snapshot'
+    assert master.seen('POST', '/tier')[0][2] == {'tier': 'snapshot'}
+    sb.touch()
+    assert sb.info['tier'] == 'hot'
+    assert sb.info['token'] == sb.token
+    assert sb.commands.run('true').exit_code == 0
+
+
+def test_retry_clears_a_quarantine(master, controller):
+    created = controller.create_sandbox(template='python')
+    master.error_attempts = 5
+    assert controller.retry_sandbox(created['id'])['error_attempts'] == 0
+
+
+def test_tier_rejection_keeps_server_error(master, controller):
+    sb = Sandbox('python', controller=controller)
+    with pytest.raises(ControllerError) as error:
+        sb.set_tier('invalid')
+    assert error.value.status == 400
+    assert sb.info['tier'] == 'hot'
+
+
+
+@pytest.mark.parametrize('options, expected', [
+    ({}, {}),
+    ({'tier': 'frozen', 'node_id': 'node-a', 'query': 'worker & + space', 'failing': True, 'limit': 20, 'offset': 40},
+     {'tier': ['frozen'], 'node': ['node-a'], 'q': ['worker & + space'], 'failing': ['true'], 'limit': ['20'], 'offset': ['40']}),
+    ({'failing': False, 'limit': 0, 'offset': 0}, {'failing': ['false'], 'limit': ['0'], 'offset': ['0']}),
+])
+def test_list_sandboxes_sends_server_filters_without_losing_false_or_zero(master, controller, options, expected):
+    from urllib.parse import urlsplit, parse_qs
+
+    master.answer = lambda method, path, body, headers: (200, [{'id': 'selected'}])
+    assert controller.list_sandboxes(**options) == [{'id': 'selected'}]
+    path = master.requests[-1][1]
+    assert urlsplit(path).path == '/v1/sandboxes'
+    assert parse_qs(urlsplit(path).query) == expected
+    if not options:
+        assert path == '/v1/sandboxes'
+
+
+
+@pytest.mark.parametrize('budget', [float('nan'), float('inf'), float('-inf'), -1])
+@pytest.mark.parametrize('connect', [False, True])
+def test_invalid_readiness_budget_makes_no_requests(master, controller, budget, connect):
+    with pytest.raises(ValueError, match='finite and non-negative'):
+        if connect:
+            Sandbox.connect('existing', 'token', controller=controller, start_timeout=budget)
+        else:
+            Sandbox('python', controller=controller, start_timeout=budget)
+    assert master.requests == []

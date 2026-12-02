@@ -11,6 +11,12 @@ import type { EgressPolicy, ExecResult, PingResult, SandboxInfo, SnapshotInfo } 
  */
 const MAX_START_FAILURES = 5;
 
+function validateStartTimeout(value: number): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error("startTimeoutMs must be finite and non-negative");
+  }
+}
+
 /**
  * Higher-level wrapper around a single sandbox. Mirrors the shape of
  * E2B / Daytona SDKs so existing agent code can swap in sandstorm with
@@ -78,6 +84,7 @@ export class Sandbox {
     if ((createOptions.template === undefined) === (createOptions.snapshotTag === undefined)) {
       throw new Error("Sandbox.create: give a template or a snapshotTag, not both or neither");
     }
+    validateStartTimeout(startTimeoutMs ?? 60_000);
     const ctrl = new Controller({ baseUrl, token, timeoutMs, caFile, fetch: fetchImpl });
     const sb = new Sandbox(ctrl, await ctrl.createSandbox(createOptions));
     try {
@@ -103,6 +110,7 @@ export class Sandbox {
    * it, which throws here.
    */
   async waitUntilRunning(startTimeoutMs = 60_000): Promise<void> {
+    validateStartTimeout(startTimeoutMs);
     const deadline = performance.now() + startTimeoutMs;
     let pauseMs = 50;
     let reason = "no reason recorded";
