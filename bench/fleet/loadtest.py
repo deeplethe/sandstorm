@@ -115,7 +115,7 @@ class Client:
             raw = e.read()
             try:
                 return e.code, json.loads(raw) if raw else {}, took
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 return e.code, raw.decode("utf-8", "replace"), took
         except Exception as e:  # connection refused, TLS, timeout
             return 0, {"error": f"{type(e).__name__}: {e}"}, time.perf_counter() - started

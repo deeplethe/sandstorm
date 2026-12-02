@@ -314,6 +314,6 @@ class Controller:
             parsed: Any
             try:
                 parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 parsed = raw.decode(errors="replace")
             raise ControllerError(e.code, parsed, url) from e
