@@ -709,6 +709,8 @@ def handle(conn: socket.socket, addr) -> None:
                         msg = json.loads(line)
                     except json.JSONDecodeError:
                         continue  # Skip malformed input, don't kill session.
+                    if not isinstance(msg, dict):
+                        continue  # Valid JSON is not necessarily a command.
                     action_in = msg.get("action")
                     if action_in == "stop":
                         _kill_process_group(proc)

@@ -182,6 +182,27 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 return json.loads(buf[: nl + 1]), bytes(buf[nl + 1 :])
         return None, bytes(buf)
 
+    def test_non_object_input_does_not_end_the_stream(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        command = {"action": "stream", "args": [sys.executable, "-c", "print(input())"], "pty": False}
+        frames = [command, None, [], 123, "invalid", {"in": "still alive\n"}]
+        b.sendall("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+        output = ""
+        leftover = b""
+        try:
+            while True:
+                message, leftover = self._read_json_line(b, leftover)
+                self.assertIsNotNone(message)
+                output += message.get("out", "")
+                if "exit_code" in message:
+                    self.assertEqual(message["exit_code"], 0)
+                    break
+            self.assertEqual(output, "still alive\n")
+        finally:
+            b.close()
+            handler.join(5)
+
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
 
