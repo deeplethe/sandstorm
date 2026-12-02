@@ -24,6 +24,7 @@ owns sandbox state.
 from __future__ import annotations
 
 import os
+import math
 import ssl
 import time
 from typing import Any
@@ -335,29 +336,44 @@ def wait_for_text(
     """
     if "\0" in marker:
         raise ValueError("marker must not contain a NUL byte")
-    deadline = time.monotonic() + timeout_secs
+    if not math.isfinite(timeout_secs) or timeout_secs < 0:
+        raise ValueError("timeout_secs must be finite and non-negative")
+    if poll_interval_ms <= 0:
+        raise ValueError("poll_interval_ms must be positive")
     last_excerpt = ""
     started = time.monotonic()
+    deadline = started + timeout_secs
     while time.monotonic() < deadline:
         # Search in the guest and transfer only the short diagnostic tail.
         with _client(sandbox_token) as c:
-            r = c.post(
-                f"/v1/sandboxes/{sandbox_id}/exec",
-                json={
-                    "args": ["sh", "-c", _POLL_LOG, "wait_for_text", path, marker],
-                    "timeout_secs": 5,
-                },
-            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                r = c.post(
+                    f"/v1/sandboxes/{sandbox_id}/exec",
+                    json={
+                        "args": ["sh", "-c", _POLL_LOG, "wait_for_text", path, marker],
+                        "timeout_secs": min(5, max(1, math.ceil(remaining))),
+                    },
+                    timeout=min(HTTP_TIMEOUT, remaining),
+                )
+            except httpx.TimeoutException:
+                if time.monotonic() < deadline:
+                    raise
+                break
             r.raise_for_status()
             result = r.json()
             last_excerpt = result.get("stdout", "") or ""
+            if time.monotonic() >= deadline:
+                break
             if result.get("exit_code") == 0:
                 return {
                     "found": True,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "last_excerpt": last_excerpt[-256:],
                 }
-        time.sleep(poll_interval_ms / 1000)
+        time.sleep(min(poll_interval_ms / 1000, max(0, deadline - time.monotonic())))
     return {
         "found": False,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
