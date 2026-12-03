@@ -408,6 +408,44 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
         a.close()
         b.close()
 
+    def test_closed_stdin_does_not_terminate_remaining_work(self):
+        """A command can finish reading input before it finishes its work."""
+        for expected_exit in (0, 7):
+            with self.subTest(exit_code=expected_exit):
+                a, b = self._make_pair()
+                handler = self._start_handle(a)
+                code = (
+                    "import os, sys, time; os.close(0); "
+                    "print('input closed', flush=True); time.sleep(0.3); "
+                    "print('work completed', flush=True); "
+                    f"sys.exit({expected_exit})"
+                )
+                b.sendall(json.dumps({
+                    "action": "stream", "args": [sys.executable, "-c", code],
+                    "pty": False,
+                }).encode() + b"\n")
+                output, leftover, exit_code = "", b"", None
+                try:
+                    while "input closed\n" not in output:
+                        msg, leftover = self._read_json_line(b, leftover)
+                        self.assertIsNotNone(msg)
+                        output += msg.get("out", "")
+                    # Additional input is no longer useful, but it must not
+                    # turn a closed input pipe into a request to kill the job.
+                    b.sendall(b'{"in":"extra input\\n"}\n{"in":"more input\\n"}\n')
+                    while exit_code is None:
+                        msg, leftover = self._read_json_line(b, leftover)
+                        self.assertIsNotNone(msg)
+                        output += msg.get("out", "")
+                        exit_code = msg.get("exit_code")
+                    self.assertEqual(output, "input closed\nwork completed\n")
+                    self.assertEqual(exit_code, expected_exit)
+                finally:
+                    b.close()
+                    handler.join(5)
+                    a.close()
+                self.assertFalse(handler.is_alive())
+
     def test_connection_close_triggers_cleanup(self):
         """Closing the client socket should trigger process cleanup."""
         a, b = self._make_pair()
