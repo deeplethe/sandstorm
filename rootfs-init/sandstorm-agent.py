@@ -329,6 +329,70 @@ def _kill_process_group(proc: subprocess.Popen, grace: float = 2.0) -> None:
         pass
 
 
+# Run after Popen has made the child a session leader. A separate interpreter
+# avoids preexec_fn, which is unsafe in this multithreaded agent. exec preserves
+# the PID/process group used by stream replies and cleanup.
+_PTY_EXEC = """\
+import fcntl, os, signal, sys, termios
+error_fd = int(sys.argv[1])
+try:
+    os.set_inheritable(error_fd, False)
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    # Python ignores these signals again after Popen restores them. Preserve
+    # restore_signals=True for the actual command across the final exec.
+    for name in ('SIGPIPE', 'SIGXFZ', 'SIGXFSZ'):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            signal.signal(signum, signal.SIG_DFL)
+    os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
+except OSError as error:
+    os.write(error_fd, str(error.errno).encode('ascii'))
+    os._exit(255)
+"""
+
+
+def _spawn_pty(args, slave: int, **kwargs) -> subprocess.Popen:
+    """Start a command with its PTY as controlling terminal, including signals."""
+    command = [args] if isinstance(args, str) else list(args)
+    executable = command[0]
+    error_read, error_write = os.pipe()
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-S", "-c", _PTY_EXEC, str(error_write), *command],
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            close_fds=True,
+            start_new_session=True,
+            pass_fds=(error_write,),
+            **kwargs,
+        )
+        proc.args = args
+        os.close(error_write)
+        error_write = None
+        # The launcher closes this descriptor on exec. Wait for success or
+        # an errno so a missing executable still gets an error reply rather
+        # than a misleading stream-started message.
+        with os.fdopen(error_read, "rb") as errors:
+            error_read = None
+            error = errors.read()
+        if error:
+            proc.wait()
+            proc = None
+            number = int(error)
+            raise OSError(number, os.strerror(number), executable)
+        return proc
+    except BaseException:
+        if proc is not None:
+            _kill_process_group(proc)
+        raise
+    finally:
+        for fd in (error_read, error_write):
+            if fd is not None:
+                os.close(fd)
+
+
 def _start_warmup() -> None:
     """If SANDSTORM_WARMUP_CMD is set, spawn it and wait for the ready handshake.
 
@@ -612,15 +676,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             if use_pty:
                 master, slave = pty.openpty()
                 try:
-                    proc = subprocess.Popen(
-                        args,
-                        stdin=slave,
-                        stdout=slave,
-                        stderr=slave,
-                        close_fds=True,
-                        start_new_session=True,
-                        **kwargs,
-                    )
+                    proc = _spawn_pty(args, slave, **kwargs)
                 except Exception:
                     os.close(master)
                     os.close(slave)
