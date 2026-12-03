@@ -732,6 +732,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # coalesced TCP frames are handled correctly throughout.
             # Uses select.select on the socket with a timeout so reader_done
             # can interrupt the loop even when the client is idle.
+            stdin_closed = False
             try:
                 while not reader_done.is_set():
                     # Consume complete lines already buffered from a
@@ -769,14 +770,18 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         _kill_process_group(proc)
                         break
                     data = msg.get("in")
-                    if data is not None and isinstance(data, str):
+                    if data is not None and isinstance(data, str) and not stdin_closed:
                         try:
                             if use_pty:
                                 _write_all(in_fd, data.encode("utf-8"))
                             else:
                                 proc.stdin.write(data.encode("utf-8"))
                                 proc.stdin.flush()
-                        except (OSError, BrokenPipeError, ValueError):
+                        except BrokenPipeError:
+                            # A command may close its input while still doing
+                            # work. Keep draining output and accepting stop.
+                            stdin_closed = True
+                        except (OSError, ValueError):
                             break
             except Exception:
                 pass
