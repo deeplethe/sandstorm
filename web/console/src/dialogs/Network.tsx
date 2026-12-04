@@ -2,7 +2,7 @@
 // The same form for one sandbox and for the default new ones start from, which
 // is why it is handed a path to post to. The master checks the entries; what
 // it objects to is shown here as it said it.
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { Egress } from "../types";
 import { api } from "../api";
@@ -17,19 +17,24 @@ export function Network({ target, onClose, onSaved }: { target: NetworkTarget | 
   const [internet, setInternet] = useState(false);
   const [allow, setAllow] = useState(""), [deny, setDeny] = useState("");
   const [err, setErr] = useState(""), [busy, setBusy] = useState(false);
+  const generation = useRef(0);
   useEscape(!!target, onClose);
   useEffect(() => {
     setErr(""); setBusy(false);
     setInternet(!!target?.egress.internet); setAllow(lines(target?.egress.allow)); setDeny(lines(target?.egress.deny));
+    return () => { generation.current++; };
   }, [target]);
 
   const save = async () => {
     if (!target) return;
+    const request = generation.current;
     setErr(""); setBusy(true);
     try {
-      onSaved(await api<Egress>(target.path, { internet, allow: entries(allow), deny: entries(deny) }));
+      const saved = await api<Egress>(target.path, { internet, allow: entries(allow), deny: entries(deny) });
+      if (request !== generation.current) return;
+      onSaved(saved);
       onClose();
-    } catch (e) { setErr(String((e as Error).message || e)); setBusy(false); }
+    } catch (e) { if (request === generation.current) { setErr(String((e as Error).message || e)); setBusy(false); } }
   };
 
   return createPortal(
