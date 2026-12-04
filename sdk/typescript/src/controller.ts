@@ -1,4 +1,5 @@
 import type {
+  NodeInfo,
   BranchOptions,
   EgressPolicy,
   EvalResult,
@@ -200,6 +201,11 @@ export class Controller {
         "Controller: no fetch implementation. Node 18+ ships fetch globally; otherwise pass `fetch` in options.",
       );
     }
+  }
+
+  /** Discover nodes and current admission refusals before selecting placement. */
+  async listNodes(): Promise<NodeInfo[]> {
+    return this.request<NodeInfo[]>("GET", "/v1/nodes");
   }
 
   // --- templates ----------------------------------------------------

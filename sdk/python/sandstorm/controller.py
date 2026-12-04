@@ -126,6 +126,15 @@ class Controller:
             _NoRedirect(), urllib.request.HTTPSHandler(context=self._ssl_context),
         )
 
+    def list_nodes(self) -> list[dict]:
+        """Discover fleet nodes and their current placement availability.
+
+        ``connected`` and optional ``not_admitting`` describe availability;
+        ``pool`` and ``id`` can be passed to sandbox creation. Placement is
+        still checked by the master when the sandbox is created.
+        """
+        return self._request("GET", "/v1/nodes")
+
     # --- templates ------------------------------------------------
 
     def list_templates(self) -> list[str]:

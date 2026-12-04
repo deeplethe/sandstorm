@@ -171,3 +171,15 @@ page = master.list_sandboxes(tier="snapshot", node_id="node-a",
 
 `query` matches the id or template name. Omit all options to retain the
 original full-list behavior. Advance `offset` to request another page.
+
+## Discovering placement targets
+
+`master.list_nodes()` returns the fleet's node IDs, pools, connectivity,
+capacity, memory pressure and optional `not_admitting` reason. Use the result
+with `node_id` or `pool` when creating a sandbox. Availability can change;
+the master checks placement again at creation.
+
+```python
+for node in master.list_nodes():
+    print(node["id"], node["pool"], node.get("not_admitting"))
+```

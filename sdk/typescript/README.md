@@ -183,3 +183,11 @@ master validates the IPv4/CIDR entries and applies changes on the node.
 failing: true, limit: 50, offset: 0 })` filters and pages on the master before
 transferring results. `query` matches an id or template name. Calling
 `listSandboxes()` without options retains the full-list behavior.
+
+## Discovering placement targets
+
+`await ctrl.listNodes()` returns `NodeInfo[]`, including IDs, pools,
+connectivity, capacity, memory pressure and an optional `not_admitting`
+reason. Pass a chosen node's `id` as `nodeId` to `createSandbox` or
+`Sandbox.create`. The master checks admission again when creating the
+sandbox because availability may change after the read.
