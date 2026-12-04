@@ -27,14 +27,17 @@ export function NewSandbox({ open, seq, internet: byDefault, onClose, onCreated 
   // Each opening starts clean and asks for the templates afresh.
   useEffect(() => {
     if (!seq) return;
+    let current = true;
     setErr(""); setOut(null);
     (async () => {
       try {
         const list = await api<TemplateEntry[]>("/v1/templates");
+        if (!current) return;
         const o = list.length ? list.map((t) => { const n = typeof t === "string" ? t : t.name; return { value: n, label: templateLabel(st.NOW?.nodes || [], n) }; }) : [{ value: "", label: "No templates registered" }];
         setTpls(o); setTpl(o[0].value); setWhere(""); setInternet("");
-      } catch (e) { setErr(String((e as Error).message || e)); }
+      } catch (e) { if (current) setErr(String((e as Error).message || e)); }
     })();
+    return () => { current = false; };
   }, [seq]);
 
   const places = placeOptions(st.NOW?.nodes || []);
