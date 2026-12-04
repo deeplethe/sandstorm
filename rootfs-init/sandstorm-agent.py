@@ -467,23 +467,86 @@ def _write_all(fd: int, data: bytes) -> None:
         pending = pending[written:]
 
 
-def _bridge_eval(code: str) -> dict:
+def _warmup_exchange(proc: subprocess.Popen, payload: bytes, deadline: float) -> bytes:
+    """Use one deadline for both pipe backpressure and a complete reply line."""
+    fd = proc.stdin.fileno()
+    os.set_blocking(fd, False)
+    pending = memoryview(payload)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+            raise TimeoutError("warmup input deadline")
+        try:
+            written = os.write(fd, pending)
+        except BlockingIOError:
+            continue
+        if written <= 0:
+            raise BrokenPipeError("input write made no progress")
+        pending = pending[written:]
+
+    # Keep bytes after a delimiter for the next request, just as readline
+    # does, while reading available chunks instead of blocking on a line.
+    if not hasattr(proc, "_sandstorm_reply_buffer"):
+        proc._sandstorm_reply_buffer = bytearray()
+    buffer = proc._sandstorm_reply_buffer
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("warmup reply deadline")
+        newline = buffer.find(b"\n")
+        if newline >= 0:
+            line = bytes(buffer[:newline + 1])
+            del buffer[:newline + 1]
+            return line
+        if not select.select([proc.stdout], [], [], remaining)[0]:
+            raise TimeoutError("warmup reply deadline")
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            line = bytes(buffer)
+            buffer.clear()
+            return line
+        buffer.extend(chunk)
+
+
+def _bridge_eval(code: str, timeout: float = 30) -> dict:
     """Route an `eval` action to the warmup subprocess and return the reply.
 
     Serialised by _warmup_lock so concurrent connections within one VM
     don't interleave on the shared stdin/stdout. Cross-VM concurrency
     is unaffected since each child VM has its own agent + warmup pair.
     """
+    global _warmup_proc, _warmup_ready
+    if not math.isfinite(timeout) or timeout <= 0:
+        return {"error": "warmup timeout must be finite and positive", "exit_code": 1}
     if not _warmup_ready or _warmup_proc is None:
         return {"error": "warmup not ready", "exit_code": 1}
-    req_id = str(next(_req_id_counter))
-    payload = json.dumps({"id": req_id, "code": code}).encode() + b"\n"
-    with _warmup_lock:
+    deadline = time.monotonic() + timeout
+    timed_out = {"error": f"warmup evaluation timed out after {timeout:g}s", "exit_code": 1}
+    if not _warmup_lock.acquire(timeout=timeout):
+        return timed_out
+    try:
+        # A previous evaluation may have discarded the helper while this
+        # call waited for the lock. A queued timeout must not kill its owner.
+        proc = _warmup_proc
+        if not _warmup_ready or proc is None:
+            return {"error": "warmup not ready", "exit_code": 1}
+        req_id = str(next(_req_id_counter))
+        payload = json.dumps({"id": req_id, "code": code}).encode() + b"\n"
         try:
-            _write_all(_warmup_proc.stdin.fileno(), payload)
-            resp_line = _warmup_proc.stdout.readline()
+            resp_line = _warmup_exchange(proc, payload, deadline)
+        except TimeoutError:
+            # An eventual late reply cannot safely be reused by the next
+            # caller. Retire this helper before releasing the shared lock.
+            _warmup_ready = False
+            _warmup_proc = None
+            _kill_process_group(proc, grace=0.1)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+            return timed_out
         except (BrokenPipeError, OSError) as e:
             return {"error": f"warmup pipe: {e}", "exit_code": 1}
+    finally:
+        _warmup_lock.release()
     if not resp_line:
         return {"error": "warmup closed stdout", "exit_code": 1}
     try:
@@ -641,7 +704,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
 
         elif action == "eval":
             if AGENT_LANG == "node":
-                _send_json(conn, _bridge_eval(cmd["code"]))
+                _send_json(conn, _bridge_eval(cmd["code"], timeout=cmd.get("timeout", 30)))
             else:
                 try:
                     eval_globals = {}
