@@ -429,8 +429,23 @@ export class Controller {
     // A header, not the path or query: this is a secret, and a query string
     // ends up in logs and in Referer.
     if (sandboxToken) headers[SANDBOX_TOKEN_HEADER] = sandboxToken;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error("Controller: request timeout must be finite and non-negative");
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const deadline = performance.now() + timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimeout = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        controller.abort();
+      } else {
+        // Node clamps larger delays to 1 ms. Re-arm against the monotonic
+        // deadline so long command budgets survive that timer limit.
+        timer = setTimeout(armTimeout, Math.min(remaining, 2 ** 31 - 1));
+      }
+    };
+    timer = setTimeout(armTimeout, Math.min(timeoutMs, 2 ** 31 - 1));
     try {
       const resp = await this.fetchImpl(url, {
         method,
