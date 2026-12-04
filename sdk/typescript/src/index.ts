@@ -28,6 +28,8 @@ export {
 } from "./controller.js";
 export { Sandbox } from "./sandbox.js";
 export type {
+  ImageTemplateOptions,
+  TemplatePull,
   BranchOptions,
   EgressPolicy,
   EvalResult,
