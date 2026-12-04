@@ -26,6 +26,10 @@ Actions:
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
 
+Stream stdin retains at most 1 MiB of unwritten UTF-8 bytes. If a new input
+frame would exceed that backlog, the agent terminates the command's process
+group and returns {"exit_code": 1, "error": "..."} as the final message.
+
 `eval` semantics depend on the recipe. By default the code is evaluated
 as a Python expression against the agent's interpreter (numpy is in
 scope when available). If /etc/sandstorm-recipe.env declares
@@ -190,6 +194,7 @@ import time
 import traceback
 from typing import Optional
 
+_STREAM_INPUT_LIMIT = 1024 * 1024
 
 
 def _subprocess_env(caller_env: dict | None = None) -> dict:
@@ -705,6 +710,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # the exit code. The main loop uses select.select on the socket
             # with a timeout so it can check reader_done periodically.
             reader_done = threading.Event()
+            stream_error = None
 
             # Reader thread: forward process output as JSON chunks.
             # In PTY mode, stdout and stderr are multiplexed on the master fd.
@@ -739,6 +745,8 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                                 continue
                             try:
                                 data = os.read(out_fd, 65536)
+                            except BlockingIOError:
+                                continue
                             except OSError:
                                 break
                             if not data:
@@ -775,7 +783,10 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                     pass
                 finally:
                     try:
-                        _send_json(conn, {"exit_code": proc.wait()})
+                        result = {"exit_code": proc.wait()}
+                        if stream_error is not None:
+                            result.update(exit_code=1, error=stream_error)
+                        _send_json(conn, result)
                     except Exception:
                         pass
                     reader_done.set()
@@ -789,8 +800,30 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # Uses select.select on the socket with a timeout so reader_done
             # can interrupt the loop even when the client is idle.
             stdin_closed = False
+            # A full input pipe must not prevent stop or disconnect handling.
+            # Keep unwritten bytes in order while selecting both descriptors.
+            pending_input = bytearray()
+            input_offset = 0
             try:
+                os.set_blocking(in_fd, False)
                 while not reader_done.is_set():
+                    if pending_input:
+                        try:
+                            written = os.write(in_fd, memoryview(pending_input)[input_offset:])
+                            if written <= 0:
+                                raise BrokenPipeError("input write made no progress")
+                            input_offset += written
+                            if input_offset == len(pending_input):
+                                pending_input.clear()
+                                input_offset = 0
+                        except BlockingIOError:
+                            pass
+                        except BrokenPipeError:
+                            stdin_closed = True
+                            pending_input.clear()
+                            input_offset = 0
+                        except (OSError, ValueError):
+                            break
                     # Consume complete lines already buffered from a
                     # previous recv() before selecting the socket. If
                     # the initial request and first input arrived in
@@ -803,7 +836,9 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         # No buffered line — select the socket for the
                         # next recv, with a timeout so reader_done can
                         # interrupt the loop.
-                        r, _, _ = select.select([conn], [], [], 0.5)
+                        r, _, _ = select.select(
+                            [conn], [in_fd] if pending_input else [], [], 0.5,
+                        )
                         if not r:
                             continue  # No data; loop re-checks reader_done.
                         # Readability promises bytes, not a complete JSON
@@ -827,18 +862,15 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         break
                     data = msg.get("in")
                     if data is not None and isinstance(data, str) and not stdin_closed:
-                        try:
-                            if use_pty:
-                                _write_all(in_fd, data.encode("utf-8"))
-                            else:
-                                proc.stdin.write(data.encode("utf-8"))
-                                proc.stdin.flush()
-                        except BrokenPipeError:
-                            # A command may close its input while still doing
-                            # work. Keep draining output and accepting stop.
-                            stdin_closed = True
-                        except (OSError, ValueError):
-                            break
+                        if data:
+                            encoded = data.encode("utf-8")
+                            if len(pending_input) - input_offset + len(encoded) > _STREAM_INPUT_LIMIT:
+                                stream_error = f"stream input backlog exceeded {_STREAM_INPUT_LIMIT} bytes"
+                                break
+                            if input_offset:
+                                del pending_input[:input_offset]
+                                input_offset = 0
+                            pending_input.extend(encoded)
             except Exception:
                 pass
             finally:
