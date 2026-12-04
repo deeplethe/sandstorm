@@ -1,4 +1,6 @@
 import type {
+  ImageTemplateOptions,
+  TemplatePull,
   BranchOptions,
   EgressPolicy,
   EvalResult,
@@ -207,6 +209,22 @@ export class Controller {
   /** The names of the registered templates. */
   async listTemplates(): Promise<string[]> {
     return this.request<string[]>("GET", "/v1/templates");
+  }
+
+  /** Start importing a public image on the nodes; inspect progress separately. */
+  async pullTemplate(options: ImageTemplateOptions): Promise<{ name: string; image: string }> {
+    const body: Record<string, unknown> = { name: options.name, image: options.image };
+    for (const [key, value] of Object.entries({
+      memory_max_mib: options.memoryMaxMib, args: options.args, env: options.env, port: options.port,
+    })) {
+      if (value !== undefined) body[key] = value;
+    }
+    return this.request("POST", "/v1/templates/from-image", body);
+  }
+
+  /** Read readiness and per-node failures for imported image templates. */
+  async listTemplatePulls(): Promise<TemplatePull[]> {
+    return this.request<TemplatePull[]>("GET", "/v1/templates/pulls");
   }
 
   // --- snapshots ----------------------------------------------------

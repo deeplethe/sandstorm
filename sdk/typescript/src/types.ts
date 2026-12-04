@@ -35,6 +35,28 @@ export interface SnapshotDetail extends SnapshotInfo {
   children: number;
 }
 
+/** Public image import overrides; omitted fields retain server/image defaults. */
+export interface ImageTemplateOptions {
+  name: string;
+  image: string;
+  memoryMaxMib?: number;
+  args?: string[];
+  env?: string[];
+  port?: number;
+}
+
+export interface TemplatePull {
+  name: string;
+  image: string;
+  /** Whether the master's template is ready for sandbox creation. */
+  ready: boolean;
+  nodes: Array<{
+    node_id: string;
+    state: "pulling" | "ready" | "failed";
+    error?: string;
+  }>;
+}
+
 export interface SandboxInfo {
   id: string;
   /** Only on the response that created it, so keep it. */

@@ -171,3 +171,18 @@ page = master.list_sandboxes(tier="snapshot", node_id="node-a",
 
 `query` matches the id or template name. Omit all options to retain the
 original full-list behavior. Advance `offset` to request another page.
+
+## Importing an image template
+
+```python
+master.pull_template("worker", "python:3.12", memory_max_mib=1024)
+for pull in master.list_template_pulls():
+    print(pull["name"], pull["ready"], pull["nodes"])
+```
+
+Import returns as soon as the master accepts it. Nodes pull asynchronously;
+inspect `ready` and the per-node `state`/`error` before placing work. Public
+images are supported. Optional `args`, `env` and `port` override image config;
+omitting them preserves server and image defaults. Repeating the same image
+template request starts another attempt. A name owned by a non-image template
+raises `ControllerError` with status 409.

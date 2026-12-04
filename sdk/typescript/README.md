@@ -183,3 +183,19 @@ master validates the IPv4/CIDR entries and applies changes on the node.
 failing: true, limit: 50, offset: 0 })` filters and pages on the master before
 transferring results. `query` matches an id or template name. Calling
 `listSandboxes()` without options retains the full-list behavior.
+
+## Importing an image template
+
+```ts
+await ctrl.pullTemplate({ name: "worker", image: "python:3.12", memoryMaxMib: 1024 });
+for (const pull of await ctrl.listTemplatePulls()) {
+  console.log(pull.name, pull.ready, pull.nodes);
+}
+```
+
+Import returns when accepted; nodes pull asynchronously. Inspect `ready` and
+the per-node `state`/`error` before placing work. Public images are supported.
+Optional `args`, `env` and `port` override the image configuration; omitted
+fields preserve server and image defaults. Repeating an image template
+request starts another attempt; a name owned by a different template kind
+raises `ControllerError` with status 409.
