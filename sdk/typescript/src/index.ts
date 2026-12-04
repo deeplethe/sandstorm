@@ -28,6 +28,7 @@ export {
 } from "./controller.js";
 export { Sandbox } from "./sandbox.js";
 export type {
+  NodeInfo,
   BranchOptions,
   EgressPolicy,
   EvalResult,
