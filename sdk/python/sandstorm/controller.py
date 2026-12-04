@@ -117,7 +117,7 @@ class Controller:
         # Built once: loading a PEM per request is wasted work, and the
         # context is what carries the private CA.
         self._ssl_context: Optional[ssl.SSLContext] = None
-        if self.base_url.startswith("https://"):
+        if self.base_url.lower().startswith("https://"):
             # cafile= replaces the default trust store rather than adding
             # to it, which is what we want: the master's CA is the only
             # issuer that should be able to sign for it.

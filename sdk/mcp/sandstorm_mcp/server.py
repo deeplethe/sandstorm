@@ -48,7 +48,7 @@ mcp = FastMCP("sandstorm")
 
 
 def _ssl_context() -> ssl.SSLContext | None:
-    if not SANDSTORM_URL.startswith("https://"):
+    if not SANDSTORM_URL.lower().startswith("https://"):
         return None
     # As the Python SDK's Controller. A context rather than verify=<path>,
     # which httpx deprecated, and cafile= replaces the default trust store
