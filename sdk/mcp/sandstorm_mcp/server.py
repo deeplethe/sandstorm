@@ -105,7 +105,7 @@ def _wait_until_running(c: httpx.Client, sandbox_id: str, deadline: float) -> di
         if remaining <= 0:
             break
         try:
-            r = c.get(f"/v1/sandboxes/{sandbox_id}", timeout=min(HTTP_TIMEOUT, remaining))
+            r = c.get(f"/v1/sandboxes/{quote(sandbox_id, safe='')}", timeout=min(HTTP_TIMEOUT, remaining))
         except httpx.TimeoutException as exc:
             if time.monotonic() < deadline:
                 raise
@@ -212,7 +212,7 @@ def spawn_sandboxes(
             # Their tokens exist only here, so nothing could reach them later.
             for s in created:
                 try:
-                    c.delete(f"/v1/sandboxes/{s['id']}")
+                    c.delete(f"/v1/sandboxes/{quote(s['id'], safe='')}")
                 except httpx.HTTPError:
                     pass  # Keep the original error.
             raise
@@ -226,7 +226,7 @@ def touch_sandbox(sandbox_id: str) -> dict[str, Any]:
     one is moved to a colder tier.
     """
     with _client() as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/touch")
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/touch")
         r.raise_for_status()
         return r.json()
 
@@ -250,7 +250,7 @@ def branch_sandbox(sandbox_id: str, tag: str) -> dict[str, Any]:
     size_bytes, created_at.
     """
     with _client(timeout=BRANCH_TIMEOUT) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/branch", json={"tag": tag})
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/branch", json={"tag": tag})
         r.raise_for_status()
         return r.json()
 
@@ -353,7 +353,7 @@ def wait_for_text(
                 break
             try:
                 r = c.post(
-                    f"/v1/sandboxes/{sandbox_id}/exec",
+                    f"/v1/sandboxes/{quote(sandbox_id, safe='')}/exec",
                     json={
                         "args": ["sh", "-c", _POLL_LOG, "wait_for_text", path, marker],
                         "timeout_secs": min(5, max(1, math.ceil(remaining))),
@@ -396,7 +396,7 @@ def list_sandboxes() -> list[dict[str, Any]]:
 def get_sandbox(sandbox_id: str) -> dict[str, Any]:
     """Fetch metadata about one sandbox by id. Its token is not included."""
     with _client() as c:
-        r = c.get(f"/v1/sandboxes/{sandbox_id}")
+        r = c.get(f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
         r.raise_for_status()
         return r.json()
 
@@ -405,7 +405,7 @@ def get_sandbox(sandbox_id: str) -> dict[str, Any]:
 def kill_sandbox(sandbox_id: str) -> dict[str, Any]:
     """Delete one sandbox, on whichever tier it is."""
     with _client() as c:
-        r = c.delete(f"/v1/sandboxes/{sandbox_id}")
+        r = c.delete(f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
         r.raise_for_status()
         return {"id": sandbox_id, "killed": True}
 
@@ -429,7 +429,7 @@ def exec_command(
     """
     body = {"args": args, "timeout_secs": timeout_secs}
     with _client(sandbox_token, _command_timeout(timeout_secs)) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/exec", json=body)
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/exec", json=body)
         r.raise_for_status()
         return r.json()
 
@@ -453,7 +453,7 @@ def eval_code(
     """
     body = {"code": code, "timeout_secs": timeout_secs}
     with _client(sandbox_token, _command_timeout(timeout_secs)) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/eval", json=body)
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/eval", json=body)
         r.raise_for_status()
         return r.json()
 
@@ -469,7 +469,7 @@ def ping_sandbox(sandbox_id: str, sandbox_token: str | None = None) -> dict[str,
     sandbox that serves nothing.
     """
     with _client(sandbox_token) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/ping")
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/ping")
         r.raise_for_status()
         return r.json()
 
