@@ -615,6 +615,32 @@ class TestPtyStream(unittest.TestCase):
 
         return send, receive
 
+    def test_initial_terminal_dimensions_are_available_to_the_command(self):
+        _, receive = self.stream([sys.executable, "-c",
+                                  "import os; s=os.get_terminal_size(0); print(s.lines, s.columns)"],
+                                 rows=37, cols=91)
+        output, status = self.output(receive)
+        self.assertEqual(status, 0)
+        self.assertIn("37 91", output)
+
+    def test_resize_updates_dimensions_and_delivers_sigwinch(self):
+        code = ("import os,signal,sys\n"
+                "def resized(*args):\n"
+                " s=os.get_terminal_size(0); print(s.lines,s.columns,flush=True); sys.exit(0)\n"
+                "signal.signal(signal.SIGWINCH,resized)\n"
+                "print('ready',flush=True)\n"
+                "signal.pause()\n")
+        send, receive = self.stream([sys.executable, "-c", code])
+        output = ""
+        while "ready" not in output:
+            message = receive()
+            output += message.get("out", "")
+        send({"action": "resize", "rows": 0, "cols": -1})
+        send({"action": "resize", "rows": 37, "cols": 91})
+        output, status = self.output(receive)
+        self.assertEqual(status, 0)
+        self.assertIn("37 91", output)
+
     def output(self, receive):
         output = ""
         while True:
