@@ -23,6 +23,7 @@ Actions:
     → {"stream": "started", "pid": 1234, "pty": true}
       then {"out": "$ "} chunks as output arrives
       client sends {"in": "ls\n"} to write to stdin
+      client sends {"action": "close_stdin"} for input EOF in non-PTY mode
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
 
@@ -825,6 +826,14 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                     if action_in == "stop":
                         _kill_process_group(proc)
                         break
+                    if action_in == "close_stdin":
+                        if not use_pty and not stdin_closed:
+                            try:
+                                proc.stdin.close()
+                            except BrokenPipeError:
+                                pass
+                            stdin_closed = True
+                        continue
                     data = msg.get("in")
                     if data is not None and isinstance(data, str) and not stdin_closed:
                         try:
