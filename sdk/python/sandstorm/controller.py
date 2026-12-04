@@ -235,15 +235,15 @@ class Controller:
         ``timeout``, in seconds, overrides the controller's HTTP timeout for
         this request.
         """
-        return self._request("GET", f"/v1/sandboxes/{sandbox_id}", timeout=timeout)
+        return self._request("GET", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}", timeout=timeout)
 
     def kill_sandbox(self, sandbox_id: str) -> None:
         """``DELETE /v1/sandboxes/:id`` — terminate one sandbox."""
-        self._request("DELETE", f"/v1/sandboxes/{sandbox_id}")
+        self._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}")
 
     def touch_sandbox(self, sandbox_id: str) -> dict:
         """``POST /v1/sandboxes/:id/touch`` — mark it used, which brings it back to hot."""
-        return self._request("POST", f"/v1/sandboxes/{sandbox_id}/touch")
+        return self._request("POST", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/touch")
 
     def branch_sandbox(self, sandbox_id: str, tag: str) -> dict:
         """``POST /v1/sandboxes/:id/branch`` — checkpoint it into a new tag.
@@ -258,7 +258,7 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/branch",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/branch",
             {"tag": tag},
             timeout=max(self.timeout, _BRANCH_TIMEOUT),
         )
@@ -295,7 +295,7 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/exec",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/exec",
             {"args": args, "timeout_secs": timeout_secs},
             sandbox_token=sandbox_token,
             timeout=self._command_timeout(timeout_secs),
@@ -315,7 +315,7 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/eval",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/eval",
             {"code": code, "timeout_secs": timeout_secs},
             sandbox_token=sandbox_token,
             timeout=self._command_timeout(timeout_secs),
@@ -328,7 +328,7 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/ping",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/ping",
             sandbox_token=sandbox_token,
         )
 
