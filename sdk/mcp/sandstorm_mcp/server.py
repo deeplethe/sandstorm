@@ -57,8 +57,8 @@ def _ssl_context() -> ssl.SSLContext | None:
     return ssl.create_default_context(cafile=SANDSTORM_CA)
 
 
-# Built once: loading a PEM per tool call is wasted work, and wait_for_text
-# opens a client per poll. A bad SANDSTORM_CA stops the server here.
+# Built once: loading a PEM per tool call is wasted work.
+# A bad SANDSTORM_CA stops the server here.
 SSL_CONTEXT = _ssl_context()
 
 
@@ -345,9 +345,9 @@ def wait_for_text(
     last_excerpt = ""
     started = time.monotonic()
     deadline = started + timeout_secs
-    while time.monotonic() < deadline:
-        # Search in the guest and transfer only the short diagnostic tail.
-        with _client(sandbox_token) as c:
+    with _client(sandbox_token) as c:
+        while time.monotonic() < deadline:
+            # Reuse the connection while searching for the marker in the guest.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -375,7 +375,7 @@ def wait_for_text(
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "last_excerpt": last_excerpt[-256:],
                 }
-        time.sleep(min(poll_interval_ms / 1000, max(0, deadline - time.monotonic())))
+            time.sleep(min(poll_interval_ms / 1000, max(0, deadline - time.monotonic())))
     return {
         "found": False,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
