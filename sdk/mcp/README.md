@@ -198,3 +198,10 @@ plans, the MCP server forwards, the master actually places sandboxes.
 
 **Isn't** — a sandbox itself. A master must be running, with at least one node
 and a registered template.
+
+### Inspecting a checkpoint
+
+`get_snapshot(tag)` returns one snapshot and its current `children` count.
+This lets a client explain a deletion refusal without listing every sandbox.
+The count is an observation, so `delete_snapshot` may still refuse a tag if
+another caller forks it after the read.
