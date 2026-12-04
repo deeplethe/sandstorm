@@ -215,6 +215,34 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 b.close()
                 handler.join(5)
 
+    def test_explicit_stdin_close_allows_a_command_to_finish_its_input(self):
+        a, b = self._make_pair()
+        b.settimeout(2)
+        handler = self._start_handle(a)
+        command = {"action": "stream", "args": [sys.executable, "-c",
+                   "import sys; print(sys.stdin.read().upper(), end=''); sys.exit(7)"], "pty": False}
+        frames = [command, {"in": "hello stdin\n"}, {"action": "close_stdin"},
+                  {"action": "close_stdin"}, {"in": "ignored after EOF"}]
+        b.sendall("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+        output, leftover = "", b""
+        try:
+            while True:
+                message, leftover = self._read_json_line(b, leftover)
+                self.assertIsNotNone(message)
+                output += message.get("out", "")
+                if "exit_code" in message:
+                    self.assertEqual(message["exit_code"], 7)
+                    break
+            self.assertEqual(output, "HELLO STDIN\n")
+        finally:
+            try:
+                b.sendall(b'{"action":"stop"}\n')
+            except OSError:
+                pass
+            b.close()
+            handler.join(5)
+        self.assertFalse(handler.is_alive())
+
     def test_partial_input_does_not_hold_an_exited_process_open(self):
         a, b = self._make_pair()
         handler = self._start_handle(a)
