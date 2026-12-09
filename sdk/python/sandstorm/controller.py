@@ -141,6 +141,28 @@ class Controller:
         """``GET /v1/templates`` — the names of the registered templates."""
         return self._request("GET", "/v1/templates")
 
+    def pull_template(
+        self, name: str, image: str, *, memory_max_mib: Optional[int] = None,
+        args: Optional[list[str]] = None, env: Optional[list[str]] = None,
+        port: Optional[int] = None,
+    ) -> dict:
+        """Ask nodes to import a public image as a template, without waiting.
+
+        Omitted overrides use the master's defaults and the image's config.
+        Use ``list_template_pulls`` to observe readiness and node failures.
+        Repeating an image template request starts another pull attempt.
+        """
+        body: dict[str, Any] = {"name": name, "image": image}
+        for key, value in {"memory_max_mib": memory_max_mib, "args": args,
+                           "env": env, "port": port}.items():
+            if value is not None:
+                body[key] = value
+        return self._request("POST", "/v1/templates/from-image", body)
+
+    def list_template_pulls(self) -> list[dict]:
+        """Read template readiness and each node's pulling/ready/failed state."""
+        return self._request("GET", "/v1/templates/pulls")
+
     # --- snapshots ------------------------------------------------
 
     def list_snapshots(self) -> list[dict]:
