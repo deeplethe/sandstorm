@@ -537,14 +537,23 @@ class BufferedLineReader:
     def __init__(self, conn: socket.socket):
         self._conn = conn
         self._buf = bytearray()
+        self._scan_from = 0
+
+    def _newline(self) -> int:
+        # Previously checked bytes cannot acquire a delimiter when recv
+        # appends a fragment. Scan each new byte once until a line is used.
+        position = self._buf.find(b"\n", self._scan_from)
+        self._scan_from = position if position >= 0 else len(self._buf)
+        return position
 
     def readline(self) -> bytes:
         """Read one complete line (terminated by \\n). Returns empty bytes on EOF."""
         while True:
-            nl = self._buf.find(b"\n")
+            nl = self._newline()
             if nl >= 0:
                 line = bytes(self._buf[: nl + 1])
                 del self._buf[: nl + 1]
+                self._scan_from = 0
                 return line
             chunk = self._conn.recv(4096)
             if not chunk:
@@ -552,6 +561,7 @@ class BufferedLineReader:
                 if self._buf:
                     remaining = bytes(self._buf)
                     self._buf.clear()
+                    self._scan_from = 0
                     return remaining
                 return b""
             self._buf.extend(chunk)
@@ -564,7 +574,7 @@ class BufferedLineReader:
         never delivered because the socket is not readable after the
         first recv() consumed both messages into the buffer.
         """
-        return self._buf.find(b"\n") >= 0
+        return self._newline() >= 0
 
     def try_readline(self) -> Optional[bytes]:
         """Return the next complete line from the buffer, or None if
@@ -573,11 +583,12 @@ class BufferedLineReader:
         Unlike readline(), this never blocks on the socket — it only
         returns a line if one is already present in the buffer.
         """
-        nl = self._buf.find(b"\n")
+        nl = self._newline()
         if nl < 0:
             return None
         line = bytes(self._buf[: nl + 1])
         del self._buf[: nl + 1]
+        self._scan_from = 0
         return line
 
     def receive(self) -> bool:

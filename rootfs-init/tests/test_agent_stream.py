@@ -87,6 +87,45 @@ class TestBufferedLineReaderCoalesced(unittest.TestCase):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         return a, b
 
+    def test_large_frames_survive_incremental_reads_and_preserve_the_next_frame(self):
+        class Chunks:
+            def __init__(self, data):
+                self.data = data
+                self.offset = 0
+
+            def recv(self, size):
+                part = self.data[self.offset:self.offset + size]
+                self.offset += len(part)
+                return part
+
+        first = b'x' * (1024 * 1024) + b'\n'
+        second = b'{"action":"ping"}\n'
+        reader = self.module.BufferedLineReader(Chunks(first + second))
+        self.assertFalse(reader.has_complete_line())
+        self.assertEqual(reader.readline(), first)
+        self.assertTrue(reader.has_complete_line())
+        self.assertEqual(reader.try_readline(), second)
+        self.assertIsNone(reader.try_readline())
+        self.assertEqual(reader.readline(), b'')
+
+    def test_stream_buffer_retains_partial_lines_across_readiness_checks(self):
+        class Chunks:
+            def __init__(self):
+                self.parts = iter([b'first', b' line\nsecond', b' line\n'])
+
+            def recv(self, size):
+                return next(self.parts, b'')
+
+        reader = self.module.BufferedLineReader(Chunks())
+        self.assertTrue(reader.receive())
+        self.assertFalse(reader.has_complete_line())
+        self.assertIsNone(reader.try_readline())
+        self.assertTrue(reader.receive())
+        self.assertEqual(reader.try_readline(), b'first line\n')
+        self.assertFalse(reader.has_complete_line())
+        self.assertTrue(reader.receive())
+        self.assertEqual(reader.try_readline(), b'second line\n')
+
     def test_has_complete_line_after_partial_read(self):
         """has_complete_line returns True when buffer contains a newline."""
         a, b = self._make_pair()
