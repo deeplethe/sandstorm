@@ -67,7 +67,7 @@ export function Dropdown({ id, options, value, onChange, ariaLabel, disabled = f
     const h = l.offsetHeight, below = innerHeight - r.bottom - 8;
     l.style.left = Math.max(8, Math.min(r.left, innerWidth - l.offsetWidth - 8)) + "px";
     l.style.top = (h > below && r.top > below ? r.top - h - 4 : r.bottom + 4) + "px";
-    (l.querySelector<HTMLButtonElement>('[aria-selected="true"]') || l.querySelector<HTMLButtonElement>("button"))?.focus();
+    (l.querySelector<HTMLButtonElement>('[aria-selected="true"]:not(:disabled)') || l.querySelector<HTMLButtonElement>("button:not(:disabled)") || l).focus();
   }, [open]);
 
   useEffect(() => {
@@ -122,7 +122,7 @@ export function Dropdown({ id, options, value, onChange, ariaLabel, disabled = f
         <svg viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4" /></svg>
       </button>
       {open && createPortal(
-        <div className="menu ddl" role="listbox" ref={list}>
+        <div className="menu ddl" role="listbox" tabIndex={-1} ref={list}>
           {options.map((o, i) => (
             <button type="button" role="option" key={i} aria-selected={i === cur} disabled={o.disabled} onClick={() => pick(i)}>{o.label}</button>
           ))}
