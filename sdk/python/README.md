@@ -183,3 +183,15 @@ fork can make deletion return 409 after a zero count was observed.
 checkpoint = master.get_snapshot("checkpoint-1")
 print(checkpoint["size_bytes"], checkpoint["children"])
 ```
+
+## Discovering placement targets
+
+`master.list_nodes()` returns the fleet's node IDs, pools, connectivity,
+capacity, memory pressure and optional `not_admitting` reason. Use the result
+with `node_id` or `pool` when creating a sandbox. Availability can change;
+the master checks placement again at creation.
+
+```python
+for node in master.list_nodes():
+    print(node["id"], node["pool"], node.get("not_admitting"))
+```
