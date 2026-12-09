@@ -138,6 +138,15 @@ class Controller:
         """``GET /v1/snapshots`` — every snapshot known to the daemon."""
         return self._request("GET", "/v1/snapshots")
 
+    def get_snapshot(self, tag: str) -> dict:
+        """Read one snapshot and the number of sandboxes still forked from it.
+
+        A snapshot with children cannot be deleted. The count is a current
+        observation; a later delete can still report a concurrent change.
+        """
+        encoded_tag = urllib.parse.quote(tag, safe="")
+        return self._request("GET", f"/v1/snapshots/{encoded_tag}/info")
+
     def delete_snapshot(self, tag: str) -> None:
         """``DELETE /v1/snapshots/:tag`` — drop both registry and disk files."""
         encoded_tag = urllib.parse.quote(tag, safe="")

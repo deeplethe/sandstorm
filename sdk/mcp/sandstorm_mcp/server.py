@@ -155,6 +155,19 @@ def list_snapshots() -> list[dict[str, Any]]:
 
 
 @mcp.tool()
+def get_snapshot(tag: str) -> dict[str, Any]:
+    """Read one snapshot, including how many sandboxes still depend on it.
+
+    The children count explains why delete_snapshot refuses a tag in use.
+    It is a current observation; another caller may create a child later.
+    """
+    with _client() as c:
+        r = c.get(f"/v1/snapshots/{quote(tag, safe='')}/info")
+        r.raise_for_status()
+        return r.json()
+
+
+@mcp.tool()
 def delete_snapshot(tag: str) -> dict[str, Any]:
     """Delete a snapshot tag. Refused with 409 while sandboxes are forked from it."""
     with _client() as c:

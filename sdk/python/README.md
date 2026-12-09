@@ -171,3 +171,15 @@ page = master.list_sandboxes(tier="snapshot", node_id="node-a",
 
 `query` matches the id or template name. Omit all options to retain the
 original full-list behavior. Advance `offset` to request another page.
+
+## Inspecting a snapshot
+
+`master.get_snapshot(tag)` returns the snapshot metadata and its current
+`children` count. Use it to see which checkpoint is still in use before
+calling `delete_snapshot`. The master remains authoritative: a concurrent
+fork can make deletion return 409 after a zero count was observed.
+
+```python
+checkpoint = master.get_snapshot("checkpoint-1")
+print(checkpoint["size_bytes"], checkpoint["children"])
+```
