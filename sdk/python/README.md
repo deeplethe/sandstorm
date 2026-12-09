@@ -171,3 +171,42 @@ page = master.list_sandboxes(tier="snapshot", node_id="node-a",
 
 `query` matches the id or template name. Omit all options to retain the
 original full-list behavior. Advance `offset` to request another page.
+
+## Inspecting a snapshot
+
+`master.get_snapshot(tag)` returns the snapshot metadata and its current
+`children` count. Use it to see which checkpoint is still in use before
+calling `delete_snapshot`. The master remains authoritative: a concurrent
+fork can make deletion return 409 after a zero count was observed.
+
+```python
+checkpoint = master.get_snapshot("checkpoint-1")
+print(checkpoint["size_bytes"], checkpoint["children"])
+```
+
+## Discovering placement targets
+
+`master.list_nodes()` returns the fleet's node IDs, pools, connectivity,
+capacity, memory pressure and optional `not_admitting` reason. Use the result
+with `node_id` or `pool` when creating a sandbox. Availability can change;
+the master checks placement again at creation.
+
+```python
+for node in master.list_nodes():
+    print(node["id"], node["pool"], node.get("not_admitting"))
+```
+
+## Importing an image template
+
+```python
+master.pull_template("worker", "python:3.12", memory_max_mib=1024)
+for pull in master.list_template_pulls():
+    print(pull["name"], pull["ready"], pull["nodes"])
+```
+
+Import returns as soon as the master accepts it. Nodes pull asynchronously;
+inspect `ready` and the per-node `state`/`error` before placing work. Public
+images are supported. Optional `args`, `env` and `port` override image config;
+omitting them preserves server and image defaults. Repeating the same image
+template request starts another attempt. A name owned by a non-image template
+raises `ControllerError` with status 409.

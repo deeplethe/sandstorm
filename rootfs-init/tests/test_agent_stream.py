@@ -90,6 +90,45 @@ class TestBufferedLineReaderCoalesced(unittest.TestCase):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         return a, b
 
+    def test_large_frames_survive_incremental_reads_and_preserve_the_next_frame(self):
+        class Chunks:
+            def __init__(self, data):
+                self.data = data
+                self.offset = 0
+
+            def recv(self, size):
+                part = self.data[self.offset:self.offset + size]
+                self.offset += len(part)
+                return part
+
+        first = b'x' * (1024 * 1024) + b'\n'
+        second = b'{"action":"ping"}\n'
+        reader = self.module.BufferedLineReader(Chunks(first + second))
+        self.assertFalse(reader.has_complete_line())
+        self.assertEqual(reader.readline(), first)
+        self.assertTrue(reader.has_complete_line())
+        self.assertEqual(reader.try_readline(), second)
+        self.assertIsNone(reader.try_readline())
+        self.assertEqual(reader.readline(), b'')
+
+    def test_stream_buffer_retains_partial_lines_across_readiness_checks(self):
+        class Chunks:
+            def __init__(self):
+                self.parts = iter([b'first', b' line\nsecond', b' line\n'])
+
+            def recv(self, size):
+                return next(self.parts, b'')
+
+        reader = self.module.BufferedLineReader(Chunks())
+        self.assertTrue(reader.receive())
+        self.assertFalse(reader.has_complete_line())
+        self.assertIsNone(reader.try_readline())
+        self.assertTrue(reader.receive())
+        self.assertEqual(reader.try_readline(), b'first line\n')
+        self.assertFalse(reader.has_complete_line())
+        self.assertTrue(reader.receive())
+        self.assertEqual(reader.try_readline(), b'second line\n')
+
     def test_has_complete_line_after_partial_read(self):
         """has_complete_line returns True when buffer contains a newline."""
         a, b = self._make_pair()
@@ -234,8 +273,8 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
             b.close()
             handler.join(5)
 
-    def test_backpressured_input_still_stops_or_reports_overflow(self):
-        for use_pty, finish in ((p, f) for p in (False, True) for f in ("stop", "disconnect", "overflow")):
+    def test_backpressured_input_still_stops_or_disconnects(self):
+        for use_pty, finish in ((p, f) for p in (False, True) for f in ("stop", "disconnect")):
             with self.subTest(pty=use_pty, finish=finish):
                 a, b = self._make_pair()
                 handler = self._start_handle(a)
@@ -254,9 +293,7 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                         self.assertIsNotNone(message)
                         output += message.get("out", "")
                     frames = [{"in": "x" * (512 * 1024)}]
-                    if finish == "overflow":
-                        frames *= 3
-                    elif finish == "stop":
+                    if finish == "stop":
                         frames.append({"action": "stop"})
                     b.sendall("".join(json.dumps(frame) + "\n" for frame in frames).encode())
                     if finish == "disconnect":
@@ -267,11 +304,7 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                         self.assertIsNotNone(message)
                         if "exit_code" in message:
                             self.assertNotEqual(message["exit_code"], 0)
-                            if finish == "overflow":
-                                self.assertEqual(message["exit_code"], 1)
-                                self.assertIn("stream input backlog exceeded 1048576 bytes", message["error"])
-                            else:
-                                self.assertNotIn("error", message)
+                            self.assertNotIn("error", message)
                             break
                     handler.join(2)
                     self.assertFalse(handler.is_alive(), "blocked stdin write ignored termination")
@@ -281,6 +314,57 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                         os.killpg(pid, signal.SIGKILL)
                     b.close()
                     handler.join(5)
+
+    def test_large_upload_to_slow_reader_uses_backpressure(self):
+        piece = "a" * (512 * 1024 - 1) + "\n"
+        payload = (piece * 16).encode()
+        expected = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        for use_pty in (False, True):
+            with self.subTest(pty=use_pty):
+                a, b = self._make_pair()
+                handler = self._start_handle(a)
+                code = (
+                    "import hashlib,json,os,time\n"
+                    + ("import tty; tty.setraw(0)\n" if use_pty else "")
+                    + "print('READY', flush=True)\n"
+                    + f"left = {len(payload)}\n"
+                    + "digest = hashlib.sha256(); total = 0\n"
+                    + "while left:\n"
+                    + "    data = os.read(0, min(left, 4096))\n"
+                    + "    if not data: raise RuntimeError('short input')\n"
+                    + "    digest.update(data); left -= len(data); total += len(data)\n"
+                    + "    time.sleep(.001)\n"
+                    + "print(json.dumps({'bytes': total, 'sha256': digest.hexdigest()}), flush=True)\n"
+                )
+                command = {"action": "stream", "args": [sys.executable, "-c", code], "pty": use_pty}
+                b.sendall((json.dumps(command) + "\n").encode())
+                pid = None
+                try:
+                    started, leftover = self._read_json_line(b)
+                    pid = started["pid"]
+                    output = ""
+                    while "READY" not in output:
+                        message, leftover = self._read_json_line(b, leftover)
+                        self.assertIsNotNone(message)
+                        output += message.get("out", "")
+                    frame = (json.dumps({"in": piece}) + "\n").encode()
+                    for _ in range(16):
+                        b.sendall(frame)
+                    output = ""
+                    while True:
+                        message, leftover = self._read_json_line(b, leftover)
+                        self.assertIsNotNone(message)
+                        output += message.get("out", "")
+                        if "exit_code" in message:
+                            self.assertEqual(message, {"exit_code": 0})
+                            break
+                    self.assertEqual(json.loads(output), expected)
+                finally:
+                    if pid is not None and _pid_alive(pid):
+                        os.killpg(pid, signal.SIGKILL)
+                    b.close()
+                    handler.join(5)
+                self.assertFalse(handler.is_alive())
 
     def test_backpressured_input_preserves_all_frames_and_utf8(self):
         pieces = ["a" * (128 * 1024), "", "中🙂" * (32 * 1024), "last\n"]
@@ -713,6 +797,32 @@ class TestPtyStream(unittest.TestCase):
             return json.loads(line)
 
         return send, receive
+
+    def test_initial_terminal_dimensions_are_available_to_the_command(self):
+        _, receive = self.stream([sys.executable, "-c",
+                                  "import os; s=os.get_terminal_size(0); print(s.lines, s.columns)"],
+                                 rows=37, cols=91)
+        output, status = self.output(receive)
+        self.assertEqual(status, 0)
+        self.assertIn("37 91", output)
+
+    def test_resize_updates_dimensions_and_delivers_sigwinch(self):
+        code = ("import os,signal,sys\n"
+                "def resized(*args):\n"
+                " s=os.get_terminal_size(0); print(s.lines,s.columns,flush=True); sys.exit(0)\n"
+                "signal.signal(signal.SIGWINCH,resized)\n"
+                "print('ready',flush=True)\n"
+                "signal.pause()\n")
+        send, receive = self.stream([sys.executable, "-c", code])
+        output = ""
+        while "ready" not in output:
+            message = receive()
+            output += message.get("out", "")
+        send({"action": "resize", "rows": 0, "cols": -1})
+        send({"action": "resize", "rows": 37, "cols": 91})
+        output, status = self.output(receive)
+        self.assertEqual(status, 0)
+        self.assertIn("37 91", output)
 
     def output(self, receive):
         output = ""
