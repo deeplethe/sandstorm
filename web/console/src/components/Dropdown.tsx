@@ -42,7 +42,7 @@ export function Dropdown({ id, options, value, onChange, ariaLabel, disabled = f
   };
   const pick = (i: number) => {
     close(true);
-    if (cur === i) return;
+    if (options[i].value === value) return;
     onChange(options[i].value);
   };
 
