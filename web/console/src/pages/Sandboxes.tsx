@@ -146,19 +146,19 @@ export function Sandboxes() {
     const todo = ids.filter((id) => !byId.has(id) || sbActions(byId.get(id)!).some(([a]) => a === act));
     const skipped = ids.length - todo.length;
     setBulkBusy(true);
-    let ok = 0; const failed: string[] = [];
+    const succeeded: string[] = [], failed: string[] = [];
     const queue = todo.slice();
     await Promise.all([0, 1, 2, 3].map(async () => {
       while (queue.length) {
         if (generation !== authGeneration) break;
         const id = queue.shift()!;
-        try { await sbDo(id, act); ok++; } catch (err) { failed.push(`${id}: ${(err as Error).message || err}`); }
+        try { await sbDo(id, act); succeeded.push(id); } catch (err) { failed.push(`${id}: ${(err as Error).message || err}`); }
       }
     }));
     setBulkBusy(false);
     if (generation !== authGeneration) return;
-    if (act === "delete") setSel((s) => { const n = new Set(s); for (const id of todo) n.delete(id); return n; });
-    flash(`${ACT_DONE[act]} ${ok}` + (skipped ? `, ${skipped} skipped (not applicable)` : "") + (failed.length ? `, ${failed.length} failed: ${failed[0]}` : ""), failed.length > 0);
+    if (act === "delete") setSel((s) => { const n = new Set(s); for (const id of succeeded) n.delete(id); return n; });
+    flash(`${ACT_DONE[act]} ${succeeded.length}` + (skipped ? `, ${skipped} skipped (not applicable)` : "") + (failed.length ? `, ${failed.length} failed: ${failed[0]}` : ""), failed.length > 0);
     void load();
   };
 
