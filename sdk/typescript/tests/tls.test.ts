@@ -123,6 +123,12 @@ describe("verifying a master under its own CA", () => {
     vi.unstubAllEnvs();
   });
 
+  it.each(["HTTPS", "hTtPs"])("verifies %s URLs with the configured CA", async (scheme) => {
+    const c = new Controller({ baseUrl: baseUrl.replace("https", scheme), caFile, token: "api-token" });
+    expect(await c.listSnapshots()).toEqual([{ tag: "py" }]);
+    expect(seen[0]!.auth).toBe("Bearer api-token");
+  });
+
   it("reaches it with caFile, and sends the token", async () => {
     const c = new Controller({ baseUrl, caFile, token: "api-token" });
     expect(await c.listSnapshots()).toEqual([{ tag: "py" }]);

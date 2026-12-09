@@ -19,10 +19,11 @@ Actions:
   {"action": "eval", "code": "1 + numpy.zeros(3).sum()"}
     → {"result": "1.0", "exit_code": 0}
 
-  {"action": "stream", "args": ["bash"], "pty": true}
+  {"action": "stream", "args": ["bash"], "pty": true, "rows": 24, "cols": 80}
     → {"stream": "started", "pid": 1234, "pty": true}
       then {"out": "$ "} chunks as output arrives
       client sends {"in": "ls\n"} to write to stdin
+      client sends {"action": "resize", "rows": 37, "cols": 91} to resize a PTY
       client sends {"action": "close_stdin"} for input EOF in non-PTY mode
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
@@ -177,6 +178,7 @@ if __name__ == "__main__":
     _start_app()
 
 import codecs
+import fcntl
 import itertools
 import math
 import pty
@@ -186,6 +188,8 @@ import signal
 import socket
 import subprocess
 import sys
+import struct
+import termios
 import threading
 import time
 import traceback
@@ -350,6 +354,12 @@ except OSError as error:
     os.write(error_fd, str(error.errno).encode('ascii'))
     os._exit(255)
 """
+
+
+def _resize_pty(fd: int, rows: int, cols: int) -> None:
+    if any(type(size) is not int or not 1 <= size <= 65535 for size in (rows, cols)):
+        raise ValueError("terminal rows and cols must be integers from 1 to 65535")
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
 def _spawn_pty(args, slave: int, **kwargs) -> subprocess.Popen:
@@ -528,14 +538,23 @@ class BufferedLineReader:
     def __init__(self, conn: socket.socket):
         self._conn = conn
         self._buf = bytearray()
+        self._scan_from = 0
+
+    def _newline(self) -> int:
+        # Previously checked bytes cannot acquire a delimiter when recv
+        # appends a fragment. Scan each new byte once until a line is used.
+        position = self._buf.find(b"\n", self._scan_from)
+        self._scan_from = position if position >= 0 else len(self._buf)
+        return position
 
     def readline(self) -> bytes:
         """Read one complete line (terminated by \\n). Returns empty bytes on EOF."""
         while True:
-            nl = self._buf.find(b"\n")
+            nl = self._newline()
             if nl >= 0:
                 line = bytes(self._buf[: nl + 1])
                 del self._buf[: nl + 1]
+                self._scan_from = 0
                 return line
             chunk = self._conn.recv(4096)
             if not chunk:
@@ -543,6 +562,7 @@ class BufferedLineReader:
                 if self._buf:
                     remaining = bytes(self._buf)
                     self._buf.clear()
+                    self._scan_from = 0
                     return remaining
                 return b""
             self._buf.extend(chunk)
@@ -555,7 +575,7 @@ class BufferedLineReader:
         never delivered because the socket is not readable after the
         first recv() consumed both messages into the buffer.
         """
-        return self._buf.find(b"\n") >= 0
+        return self._newline() >= 0
 
     def try_readline(self) -> Optional[bytes]:
         """Return the next complete line from the buffer, or None if
@@ -564,11 +584,12 @@ class BufferedLineReader:
         Unlike readline(), this never blocks on the socket — it only
         returns a line if one is already present in the buffer.
         """
-        nl = self._buf.find(b"\n")
+        nl = self._newline()
         if nl < 0:
             return None
         line = bytes(self._buf[: nl + 1])
         del self._buf[: nl + 1]
+        self._scan_from = 0
         return line
 
     def receive(self) -> bool:
@@ -677,6 +698,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             if use_pty:
                 master, slave = pty.openpty()
                 try:
+                    _resize_pty(master, cmd.get("rows", 24), cmd.get("cols", 80))
                     proc = _spawn_pty(args, slave, **kwargs)
                 except Exception:
                     os.close(master)
@@ -826,6 +848,13 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                     if action_in == "stop":
                         _kill_process_group(proc)
                         break
+                    if action_in == "resize":
+                        if use_pty:
+                            try:
+                                _resize_pty(out_fd, msg.get("rows"), msg.get("cols"))
+                            except ValueError:
+                                pass  # Invalid dimensions must not stop a session.
+                        continue
                     if action_in == "close_stdin":
                         if not use_pty and not stdin_closed:
                             try:
