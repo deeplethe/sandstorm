@@ -28,6 +28,18 @@ Actions:
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
 
+Stream stdin pauses socket reads at a 1 MiB unwritten UTF-8 high-water mark,
+resuming as the child drains input instead of failing a large upload. The
+already received JSON frame can cross that mark; buffered control frames
+are still handled, while later frames share the socket's backpressure.
+
+In non-PTY mode, close_stdin waits for accepted input to drain, closes the
+pipe once, and ignores later input while continuing to return output and
+the exit status. In PTY mode close_stdin is intentionally ignored: the
+master is bidirectional, not a half-closeable input pipe. Clients may send
+the terminal's configured EOF character as ordinary input when its terminal
+mode interprets it, or use stop to terminate the session.
+
 `eval` semantics depend on the recipe. By default the code is evaluated
 as a Python expression against the agent's interpreter (numpy is in
 scope when available). If /etc/sandstorm-recipe.env declares
@@ -195,6 +207,7 @@ import time
 import traceback
 from typing import Optional
 
+_STREAM_INPUT_LIMIT = 1024 * 1024
 
 
 def _subprocess_env(caller_env: dict | None = None) -> dict:
@@ -762,6 +775,8 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                                 continue
                             try:
                                 data = os.read(out_fd, 65536)
+                            except BlockingIOError:
+                                continue
                             except OSError:
                                 break
                             if not data:
@@ -812,8 +827,39 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # Uses select.select on the socket with a timeout so reader_done
             # can interrupt the loop even when the client is idle.
             stdin_closed = False
+            stdin_close_requested = False
+            # A full input pipe must not prevent stop or disconnect handling.
+            # Keep unwritten bytes in order while selecting both descriptors.
+            pending_input = bytearray()
+            input_offset = 0
             try:
+                os.set_blocking(in_fd, False)
                 while not reader_done.is_set():
+                    if pending_input and not stdin_closed:
+                        try:
+                            written = os.write(in_fd, memoryview(pending_input)[input_offset:])
+                            if written <= 0:
+                                raise BrokenPipeError("input write made no progress")
+                            input_offset += written
+                            if input_offset == len(pending_input):
+                                pending_input.clear()
+                                input_offset = 0
+                        except BlockingIOError:
+                            pass
+                        except BrokenPipeError:
+                            stdin_closed = True
+                            in_fd = None
+                            pending_input.clear()
+                            input_offset = 0
+                        except (OSError, ValueError):
+                            break
+                    if stdin_close_requested and not pending_input and not stdin_closed:
+                        try:
+                            proc.stdin.close()
+                        except BrokenPipeError:
+                            pass
+                        stdin_closed = True
+                        in_fd = None
                     # Consume complete lines already buffered from a
                     # previous recv() before selecting the socket. If
                     # the initial request and first input arrived in
@@ -826,7 +872,13 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         # No buffered line — select the socket for the
                         # next recv, with a timeout so reader_done can
                         # interrupt the loop.
-                        r, _, _ = select.select([conn], [], [], 0.5)
+                        # Stop accepting more socket data at the high-water
+                        # mark. Keep draining stdin so the sender can resume.
+                        accepting_input = len(pending_input) - input_offset < _STREAM_INPUT_LIMIT
+                        r, _, _ = select.select(
+                            [conn] if accepting_input else [],
+                            [in_fd] if pending_input else [], [], 0.5,
+                        )
                         if not r:
                             continue  # No data; loop re-checks reader_done.
                         # Readability promises bytes, not a complete JSON
@@ -856,27 +908,17 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                                 pass  # Invalid dimensions must not stop a session.
                         continue
                     if action_in == "close_stdin":
-                        if not use_pty and not stdin_closed:
-                            try:
-                                proc.stdin.close()
-                            except BrokenPipeError:
-                                pass
-                            stdin_closed = True
+                        if not use_pty:
+                            stdin_close_requested = True
                         continue
                     data = msg.get("in")
-                    if data is not None and isinstance(data, str) and not stdin_closed:
-                        try:
-                            if use_pty:
-                                _write_all(in_fd, data.encode("utf-8"))
-                            else:
-                                proc.stdin.write(data.encode("utf-8"))
-                                proc.stdin.flush()
-                        except BrokenPipeError:
-                            # A command may close its input while still doing
-                            # work. Keep draining output and accepting stop.
-                            stdin_closed = True
-                        except (OSError, ValueError):
-                            break
+                    if data is not None and isinstance(data, str) and not stdin_closed and not stdin_close_requested:
+                        if data:
+                            encoded = data.encode("utf-8")
+                            if input_offset:
+                                del pending_input[:input_offset]
+                                input_offset = 0
+                            pending_input.extend(encoded)
             except Exception:
                 pass
             finally:
