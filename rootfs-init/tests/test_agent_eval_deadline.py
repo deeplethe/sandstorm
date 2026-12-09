@@ -1,9 +1,12 @@
 """A stalled warm runtime must not hold every later evaluation indefinitely."""
 import importlib.util
+from contextlib import contextmanager
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -16,6 +19,113 @@ spec.loader.exec_module(agent)
 
 
 class EvaluationDeadline(unittest.TestCase):
+    def request(self, code="query", **options):
+        replies = []
+        request = json.dumps({"action": "eval", "code": code, **options}).encode()
+        conn = SimpleNamespace(sendall=lambda data: replies.append(json.loads(data)))
+        reader = SimpleNamespace(readline=lambda: request)
+        agent._handle_request(conn, reader)
+        self.assertEqual(len(replies), 1)
+        return replies[0]
+
+    @contextmanager
+    def recipe(self, restart_mode="ready"):
+        processes = []
+        popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            proc = popen(*args, **kwargs)
+            processes.append(proc)
+            return proc
+
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "helper.py"
+            script.write_text(
+                "import json,os,sys,time\n"
+                "from pathlib import Path\n"
+                "state = Path(sys.argv[1])\n"
+                "count = int(state.read_text()) if state.exists() else 0\n"
+                "state.write_text(str(count + 1))\n"
+                "if count and sys.argv[2] != 'ready':\n"
+                "    sys.stdout.write('[]\\n' if sys.argv[2] == 'invalid' else '{\"ready\":')\n"
+                "    sys.stdout.flush(); time.sleep(30)\n"
+                "else:\n"
+                "    print(json.dumps({'ready': True}), flush=True)\n"
+                "    for line in sys.stdin:\n"
+                "        request = json.loads(line)\n"
+                "        if request['code'] == 'stall': time.sleep(30)\n"
+                "        print(json.dumps({'id': request['id'], 'result': {'pid': os.getpid(), 'code': request['code']}}), flush=True)\n"
+            )
+            recipe = {"SANDSTORM_WARMUP_CMD": shlex.join([sys.executable, "-u", str(script), str(Path(directory) / "starts"), restart_mode]),
+                      "SANDSTORM_WARMUP_TIMEOUT": "120"}
+            with patch.object(agent, "RECIPE_ENV", recipe), patch.object(agent, "AGENT_LANG", "node"), \
+                    patch.object(agent, "_warmup_proc", None), patch.object(agent, "_warmup_ready", False), \
+                    patch.object(agent.subprocess, "Popen", spawn):
+                try:
+                    agent._start_warmup()
+                    self.assertTrue(agent._warmup_ready)
+                    yield processes
+                finally:
+                    for proc in processes:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait()
+                        for stream in (proc.stdin, proc.stdout, proc.stderr):
+                            stream.close()
+
+    def test_eval_after_timeout_starts_a_fresh_ready_helper(self):
+        with self.recipe() as processes:
+            first = processes[0]
+            reply = self.request("stall", timeout=0.05)
+            self.assertIn("timed out", reply["error"])
+            self.assertEqual(reply["exit_code"], 1)
+            self.assertIsNotNone(first.poll())
+            self.assertIsNone(agent._warmup_proc)
+            reply = self.request("recovered", timeout=2)
+            self.assertEqual(reply.get("exit_code"), 0, reply)
+            self.assertEqual(len(processes), 2)
+            self.assertNotEqual(processes[1].pid, first.pid)
+            self.assertEqual(json.loads(reply["result_json"]), {"pid": processes[1].pid, "code": "recovered"})
+
+    def test_restart_handshake_failure_never_returns_a_result(self):
+        for mode in ("partial", "invalid"):
+            with self.subTest(mode=mode), self.recipe(mode) as processes:
+                self.assertIn("timed out", self.request("stall", timeout=0.05)["error"])
+                started = time.monotonic()
+                reply = self.request("recovered", timeout=0.1)
+                self.assertLess(time.monotonic() - started, 0.8)
+                self.assertEqual(reply["exit_code"], 1)
+                self.assertNotIn("result_json", reply)
+                self.assertIn("timed out" if mode == "partial" else "restart did not become ready", reply["error"])
+                self.assertEqual(len(processes), 2)
+                self.assertTrue(all(proc.poll() is not None for proc in processes))
+                self.assertIsNone(agent._warmup_proc)
+                self.assertFalse(agent._warmup_ready)
+
+    def test_null_and_omitted_timeouts_use_the_default(self):
+        with self.recipe() as processes:
+            for options in ({}, {"timeout": None}):
+                with self.subTest(options=options):
+                    reply = self.request("default", **options)
+                    self.assertEqual(reply.get("exit_code"), 0, reply)
+                    self.assertEqual(json.loads(reply["result_json"]), {"pid": processes[0].pid, "code": "default"})
+            self.assertEqual(len(processes), 1)
+
+    def test_invalid_timeouts_leave_the_healthy_helper_usable(self):
+        values = ["5", True, False, 0, -1, float("inf"), float("nan"), 10 ** 1000,
+                  threading.TIMEOUT_MAX * 2, [], {}]
+        with self.recipe() as processes:
+            for value in values:
+                with self.subTest(value=value):
+                    reply = self.request(timeout=value)
+                    self.assertEqual(reply.get("exit_code"), 1, reply)
+                    self.assertTrue(reply.get("error", "").startswith("warmup timeout must be"), reply)
+                    self.assertNotIn("traceback", reply)
+            reply = self.request("still ready", timeout=2)
+            self.assertEqual(reply.get("exit_code"), 0, reply)
+            self.assertEqual(json.loads(reply["result_json"]), {"pid": processes[0].pid, "code": "still ready"})
+            self.assertEqual(len(processes), 1)
+
     def run_helper(self, script, code="query", held_lock=False, success=False):
         proc = subprocess.Popen([sys.executable, "-u", "-c", script], stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, start_new_session=True)

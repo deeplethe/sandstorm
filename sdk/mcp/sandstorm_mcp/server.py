@@ -48,7 +48,7 @@ mcp = FastMCP("sandstorm")
 
 
 def _ssl_context() -> ssl.SSLContext | None:
-    if not SANDSTORM_URL.startswith("https://"):
+    if not SANDSTORM_URL.lower().startswith("https://"):
         return None
     # As the Python SDK's Controller. A context rather than verify=<path>,
     # which httpx deprecated, and cafile= replaces the default trust store
@@ -57,8 +57,8 @@ def _ssl_context() -> ssl.SSLContext | None:
     return ssl.create_default_context(cafile=SANDSTORM_CA)
 
 
-# Built once: loading a PEM per tool call is wasted work, and wait_for_text
-# opens a client per poll. A bad SANDSTORM_CA stops the server here.
+# Built once: loading a PEM per tool call is wasted work.
+# A bad SANDSTORM_CA stops the server here.
 SSL_CONTEXT = _ssl_context()
 
 
@@ -105,7 +105,7 @@ def _wait_until_running(c: httpx.Client, sandbox_id: str, deadline: float) -> di
         if remaining <= 0:
             break
         try:
-            r = c.get(f"/v1/sandboxes/{sandbox_id}", timeout=min(HTTP_TIMEOUT, remaining))
+            r = c.get(f"/v1/sandboxes/{quote(sandbox_id, safe='')}", timeout=min(HTTP_TIMEOUT, remaining))
         except httpx.TimeoutException as exc:
             if time.monotonic() < deadline:
                 raise
@@ -150,6 +150,19 @@ def list_snapshots() -> list[dict[str, Any]]:
     """
     with _client() as c:
         r = c.get("/v1/snapshots")
+        r.raise_for_status()
+        return r.json()
+
+
+@mcp.tool()
+def get_snapshot(tag: str) -> dict[str, Any]:
+    """Read one snapshot, including how many sandboxes still depend on it.
+
+    The children count explains why delete_snapshot refuses a tag in use.
+    It is a current observation; another caller may create a child later.
+    """
+    with _client() as c:
+        r = c.get(f"/v1/snapshots/{quote(tag, safe='')}/info")
         r.raise_for_status()
         return r.json()
 
@@ -212,7 +225,7 @@ def spawn_sandboxes(
             # Their tokens exist only here, so nothing could reach them later.
             for s in created:
                 try:
-                    c.delete(f"/v1/sandboxes/{s['id']}")
+                    c.delete(f"/v1/sandboxes/{quote(s['id'], safe='')}")
                 except httpx.HTTPError:
                     pass  # Keep the original error.
             raise
@@ -226,7 +239,7 @@ def touch_sandbox(sandbox_id: str) -> dict[str, Any]:
     one is moved to a colder tier.
     """
     with _client() as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/touch")
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/touch")
         r.raise_for_status()
         return r.json()
 
@@ -250,7 +263,7 @@ def branch_sandbox(sandbox_id: str, tag: str) -> dict[str, Any]:
     size_bytes, created_at.
     """
     with _client(timeout=BRANCH_TIMEOUT) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/branch", json={"tag": tag})
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/branch", json={"tag": tag})
         r.raise_for_status()
         return r.json()
 
@@ -345,15 +358,15 @@ def wait_for_text(
     last_excerpt = ""
     started = time.monotonic()
     deadline = started + timeout_secs
-    while time.monotonic() < deadline:
-        # Search in the guest and transfer only the short diagnostic tail.
-        with _client(sandbox_token) as c:
+    with _client(sandbox_token) as c:
+        while time.monotonic() < deadline:
+            # Reuse the connection while searching for the marker in the guest.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             try:
                 r = c.post(
-                    f"/v1/sandboxes/{sandbox_id}/exec",
+                    f"/v1/sandboxes/{quote(sandbox_id, safe='')}/exec",
                     json={
                         "args": ["sh", "-c", _POLL_LOG, "wait_for_text", path, marker],
                         "timeout_secs": min(5, max(1, math.ceil(remaining))),
@@ -375,7 +388,7 @@ def wait_for_text(
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                     "last_excerpt": last_excerpt[-256:],
                 }
-        time.sleep(min(poll_interval_ms / 1000, max(0, deadline - time.monotonic())))
+            time.sleep(min(poll_interval_ms / 1000, max(0, deadline - time.monotonic())))
     return {
         "found": False,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
@@ -396,7 +409,7 @@ def list_sandboxes() -> list[dict[str, Any]]:
 def get_sandbox(sandbox_id: str) -> dict[str, Any]:
     """Fetch metadata about one sandbox by id. Its token is not included."""
     with _client() as c:
-        r = c.get(f"/v1/sandboxes/{sandbox_id}")
+        r = c.get(f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
         r.raise_for_status()
         return r.json()
 
@@ -405,7 +418,7 @@ def get_sandbox(sandbox_id: str) -> dict[str, Any]:
 def kill_sandbox(sandbox_id: str) -> dict[str, Any]:
     """Delete one sandbox, on whichever tier it is."""
     with _client() as c:
-        r = c.delete(f"/v1/sandboxes/{sandbox_id}")
+        r = c.delete(f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
         r.raise_for_status()
         return {"id": sandbox_id, "killed": True}
 
@@ -429,7 +442,7 @@ def exec_command(
     """
     body = {"args": args, "timeout_secs": timeout_secs}
     with _client(sandbox_token, _command_timeout(timeout_secs)) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/exec", json=body)
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/exec", json=body)
         r.raise_for_status()
         return r.json()
 
@@ -453,7 +466,7 @@ def eval_code(
     """
     body = {"code": code, "timeout_secs": timeout_secs}
     with _client(sandbox_token, _command_timeout(timeout_secs)) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/eval", json=body)
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/eval", json=body)
         r.raise_for_status()
         return r.json()
 
@@ -469,7 +482,7 @@ def ping_sandbox(sandbox_id: str, sandbox_token: str | None = None) -> dict[str,
     sandbox that serves nothing.
     """
     with _client(sandbox_token) as c:
-        r = c.post(f"/v1/sandboxes/{sandbox_id}/ping")
+        r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/ping")
         r.raise_for_status()
         return r.json()
 

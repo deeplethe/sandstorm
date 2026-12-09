@@ -19,10 +19,11 @@ Actions:
   {"action": "eval", "code": "1 + numpy.zeros(3).sum()"}
     → {"result": "1.0", "exit_code": 0}
 
-  {"action": "stream", "args": ["bash"], "pty": true}
+  {"action": "stream", "args": ["bash"], "pty": true, "rows": 24, "cols": 80}
     → {"stream": "started", "pid": 1234, "pty": true}
       then {"out": "$ "} chunks as output arrives
       client sends {"in": "ls\n"} to write to stdin
+      client sends {"action": "resize", "rows": 37, "cols": 91} to resize a PTY
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
 
@@ -176,6 +177,7 @@ if __name__ == "__main__":
     _start_app()
 
 import codecs
+import fcntl
 import itertools
 import math
 import pty
@@ -185,6 +187,8 @@ import signal
 import socket
 import subprocess
 import sys
+import struct
+import termios
 import threading
 import time
 import traceback
@@ -351,6 +355,12 @@ except OSError as error:
 """
 
 
+def _resize_pty(fd: int, rows: int, cols: int) -> None:
+    if any(type(size) is not int or not 1 <= size <= 65535 for size in (rows, cols)):
+        raise ValueError("terminal rows and cols must be integers from 1 to 65535")
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
 def _spawn_pty(args, slave: int, **kwargs) -> subprocess.Popen:
     """Start a command with its PTY as controlling terminal, including signals."""
     command = [args] if isinstance(args, str) else list(args)
@@ -393,7 +403,7 @@ def _spawn_pty(args, slave: int, **kwargs) -> subprocess.Popen:
                 os.close(fd)
 
 
-def _start_warmup() -> None:
+def _start_warmup(deadline: Optional[float] = None) -> None:
     """If SANDSTORM_WARMUP_CMD is set, spawn it and wait for the ready handshake.
 
     The warmup process speaks a line-JSON protocol on stdin/stdout. First
@@ -413,6 +423,12 @@ def _start_warmup() -> None:
     except ValueError as e:
         print(f"sandstorm: invalid warmup timeout: {e}", flush=True)
         return
+    ready_deadline = time.monotonic() + timeout
+    if deadline is not None:
+        ready_deadline = min(ready_deadline, deadline)
+        timeout = ready_deadline - time.monotonic()
+        if timeout <= 0:
+            return
     print(f"sandstorm: starting warmup (lang={AGENT_LANG}): {cmd}", flush=True)
     try:
         _warmup_proc = subprocess.Popen(
@@ -433,10 +449,9 @@ def _start_warmup() -> None:
     # Read only one byte after each readiness check: readline() can block
     # forever after select notices an incomplete JSON line.
     try:
-        deadline = time.monotonic() + timeout
         ready_line = bytearray()
         while not ready_line.endswith(b"\n"):
-            remaining = deadline - time.monotonic()
+            remaining = ready_deadline - time.monotonic()
             if remaining <= 0 or not select.select([_warmup_proc.stdout], [], [], remaining)[0]:
                 raise TimeoutError(f"ready handshake exceeded {timeout:g} s")
             chunk = os.read(_warmup_proc.stdout.fileno(), 1)
@@ -508,7 +523,7 @@ def _warmup_exchange(proc: subprocess.Popen, payload: bytes, deadline: float) ->
         buffer.extend(chunk)
 
 
-def _bridge_eval(code: str, timeout: float = 30) -> dict:
+def _bridge_eval(code: str, timeout: Optional[float] = 30) -> dict:
     """Route an `eval` action to the warmup subprocess and return the reply.
 
     Serialised by _warmup_lock so concurrent connections within one VM
@@ -516,20 +531,33 @@ def _bridge_eval(code: str, timeout: float = 30) -> dict:
     is unaffected since each child VM has its own agent + warmup pair.
     """
     global _warmup_proc, _warmup_ready
-    if not math.isfinite(timeout) or timeout <= 0:
-        return {"error": "warmup timeout must be finite and positive", "exit_code": 1}
-    if not _warmup_ready or _warmup_proc is None:
-        return {"error": "warmup not ready", "exit_code": 1}
+    if timeout is None:
+        timeout = 30
+    invalid_timeout = {"error": "warmup timeout must be a finite positive number within the platform timeout range", "exit_code": 1}
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return invalid_timeout
+    try:
+        timeout = float(timeout)
+    except (OverflowError, ValueError):
+        return invalid_timeout
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > threading.TIMEOUT_MAX:
+        return invalid_timeout
     deadline = time.monotonic() + timeout
     timed_out = {"error": f"warmup evaluation timed out after {timeout:g}s", "exit_code": 1}
     if not _warmup_lock.acquire(timeout=timeout):
         return timed_out
     try:
-        # A previous evaluation may have discarded the helper while this
-        # call waited for the lock. A queued timeout must not kill its owner.
+        # Restart only after acquiring the lock: a waiting caller must not
+        # disturb its owner, and startup shares this request's deadline.
+        if not _warmup_ready or _warmup_proc is None:
+            if not RECIPE_ENV.get("SANDSTORM_WARMUP_CMD"):
+                return {"error": "warmup not ready", "exit_code": 1}
+            _start_warmup(deadline=deadline)
+            if not _warmup_ready or _warmup_proc is None:
+                if time.monotonic() >= deadline:
+                    return timed_out
+                return {"error": "warmup restart did not become ready", "exit_code": 1}
         proc = _warmup_proc
-        if not _warmup_ready or proc is None:
-            return {"error": "warmup not ready", "exit_code": 1}
         req_id = str(next(_req_id_counter))
         payload = json.dumps({"id": req_id, "code": code}).encode() + b"\n"
         try:
@@ -590,14 +618,23 @@ class BufferedLineReader:
     def __init__(self, conn: socket.socket):
         self._conn = conn
         self._buf = bytearray()
+        self._scan_from = 0
+
+    def _newline(self) -> int:
+        # Previously checked bytes cannot acquire a delimiter when recv
+        # appends a fragment. Scan each new byte once until a line is used.
+        position = self._buf.find(b"\n", self._scan_from)
+        self._scan_from = position if position >= 0 else len(self._buf)
+        return position
 
     def readline(self) -> bytes:
         """Read one complete line (terminated by \\n). Returns empty bytes on EOF."""
         while True:
-            nl = self._buf.find(b"\n")
+            nl = self._newline()
             if nl >= 0:
                 line = bytes(self._buf[: nl + 1])
                 del self._buf[: nl + 1]
+                self._scan_from = 0
                 return line
             chunk = self._conn.recv(4096)
             if not chunk:
@@ -605,6 +642,7 @@ class BufferedLineReader:
                 if self._buf:
                     remaining = bytes(self._buf)
                     self._buf.clear()
+                    self._scan_from = 0
                     return remaining
                 return b""
             self._buf.extend(chunk)
@@ -617,7 +655,7 @@ class BufferedLineReader:
         never delivered because the socket is not readable after the
         first recv() consumed both messages into the buffer.
         """
-        return self._buf.find(b"\n") >= 0
+        return self._newline() >= 0
 
     def try_readline(self) -> Optional[bytes]:
         """Return the next complete line from the buffer, or None if
@@ -626,11 +664,12 @@ class BufferedLineReader:
         Unlike readline(), this never blocks on the socket — it only
         returns a line if one is already present in the buffer.
         """
-        nl = self._buf.find(b"\n")
+        nl = self._newline()
         if nl < 0:
             return None
         line = bytes(self._buf[: nl + 1])
         del self._buf[: nl + 1]
+        self._scan_from = 0
         return line
 
     def receive(self) -> bool:
@@ -739,6 +778,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             if use_pty:
                 master, slave = pty.openpty()
                 try:
+                    _resize_pty(master, cmd.get("rows", 24), cmd.get("cols", 80))
                     proc = _spawn_pty(args, slave, **kwargs)
                 except Exception:
                     os.close(master)
@@ -888,6 +928,13 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                     if action_in == "stop":
                         _kill_process_group(proc)
                         break
+                    if action_in == "resize":
+                        if use_pty:
+                            try:
+                                _resize_pty(out_fd, msg.get("rows"), msg.get("cols"))
+                            except ValueError:
+                                pass  # Invalid dimensions must not stop a session.
+                        continue
                     data = msg.get("in")
                     if data is not None and isinstance(data, str) and not stdin_closed:
                         try:
