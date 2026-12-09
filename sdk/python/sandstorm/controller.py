@@ -384,7 +384,8 @@ class Controller:
                     return None
                 return json.loads(raw)
         except urllib.error.HTTPError as e:
-            raw = e.read()
+            with e:
+                raw = e.read()
             parsed: Any
             try:
                 parsed = json.loads(raw) if raw else {}
