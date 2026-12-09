@@ -192,7 +192,7 @@ export class Controller {
     this.caFile = opts.caFile ?? (envCa || undefined);
     this.fetchImpl =
       opts.fetch ??
-      (this.caFile && base.startsWith("https://")
+      (this.caFile && base.toLowerCase().startsWith("https://")
         ? fetchWithCa(this.caFile)
         : globalThis.fetch);
     if (typeof this.fetchImpl !== "function") {
