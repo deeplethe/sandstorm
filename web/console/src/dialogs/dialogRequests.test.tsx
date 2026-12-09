@@ -30,14 +30,15 @@ async function submit(selector: string) {
   });
 }
 
-it.each([true, false])("does not publish an older network save into a different target (success=%s)", async (success) => {
+it.each([true, false])("preserves completion without changing a newer network target (success=%s)", async (success) => {
   const onSaved = vi.fn(), onClose = vi.fn();
   const target = (path: string) => ({ title: path, intro: "", path, egress: { internet: true } });
   await act(async () => { root.render(<Network target={target("/first")} onSaved={onSaved} onClose={onClose} />); });
   await submit("#netDlg form");
   await act(async () => { root.render(<Network target={target("/second")} onSaved={onSaved} onClose={onClose} />); });
   await act(async () => { respond(success ? Response.json({ internet: false }) : new Response("old failure", { status: 503 })); });
-  expect(onSaved).not.toHaveBeenCalled();
+  expect(onSaved).toHaveBeenCalledTimes(success ? 1 : 0);
+  if (success) expect(onSaved).toHaveBeenCalledWith({ internet: false });
   expect(onClose).not.toHaveBeenCalled();
   expect(document.querySelector("#netDlg")?.textContent).not.toContain("old failure");
   expect(document.querySelector("#netDlg h1")?.textContent).toBe("/second");

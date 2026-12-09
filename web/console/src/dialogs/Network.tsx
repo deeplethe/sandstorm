@@ -31,8 +31,8 @@ export function Network({ target, onClose, onSaved }: { target: NetworkTarget | 
     setErr(""); setBusy(true);
     try {
       const saved = await api<Egress>(target.path, { internet, allow: entries(allow), deny: entries(deny) });
-      if (request !== generation.current) return;
       onSaved(saved);
+      if (request !== generation.current) return;
       onClose();
     } catch (e) { if (request === generation.current) { setErr(String((e as Error).message || e)); setBusy(false); } }
   };
