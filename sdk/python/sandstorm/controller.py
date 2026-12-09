@@ -366,7 +366,7 @@ class Controller:
         timeout: Optional[float] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
-        data = json.dumps(body).encode() if body is not None else None
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8", "backslashreplace") if body is not None else None
         headers = {"Content-Type": "application/json"} if body is not None else {}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
