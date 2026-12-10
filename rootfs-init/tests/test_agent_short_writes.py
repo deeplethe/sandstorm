@@ -1,6 +1,5 @@
 """Exercise short writes to the unbuffered warmup pipe."""
 import importlib.util
-import io
 import itertools
 import json
 import os
@@ -27,13 +26,18 @@ class ShortWrites(unittest.TestCase):
             flush=lambda: None,
             fileno=lambda: write_fd,
         )
-        proc = SimpleNamespace(stdin=stdin, stdout=io.BytesIO(b'{"id":"1","result":"ok"}\n'))
+        reply_read, reply_write = os.pipe()
+        os.write(reply_write, b'{"id":"1","result":"ok"}\n')
+        os.close(reply_write)
+        reply = os.fdopen(reply_read, "rb", buffering=0)
+        proc = SimpleNamespace(stdin=stdin, stdout=reply)
         code = "console.log('你好🙂')" * 10
         try:
             with patch.object(agent, "_warmup_ready", True), patch.object(agent, "_warmup_proc", proc), \
                  patch.object(agent, "_req_id_counter", itertools.count(1)), patch.object(agent.os, "write", short_write):
                 result = agent._bridge_eval(code)
         finally:
+            reply.close()
             os.close(write_fd)
         with os.fdopen(read_fd, "rb") as reader:
             sent = reader.read()

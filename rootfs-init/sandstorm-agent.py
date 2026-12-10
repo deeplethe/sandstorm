@@ -24,8 +24,21 @@ Actions:
       then {"out": "$ "} chunks as output arrives
       client sends {"in": "ls\n"} to write to stdin
       client sends {"action": "resize", "rows": 37, "cols": 91} to resize a PTY
+      client sends {"action": "close_stdin"} for input EOF in non-PTY mode
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
+
+Stream stdin pauses socket reads at a 1 MiB unwritten UTF-8 high-water mark,
+resuming as the child drains input instead of failing a large upload. The
+already received JSON frame can cross that mark; buffered control frames
+are still handled, while later frames share the socket's backpressure.
+
+In non-PTY mode, close_stdin waits for accepted input to drain, closes the
+pipe once, and ignores later input while continuing to return output and
+the exit status. In PTY mode close_stdin is intentionally ignored: the
+master is bidirectional, not a half-closeable input pipe. Clients may send
+the terminal's configured EOF character as ordinary input when its terminal
+mode interprets it, or use stop to terminate the session.
 
 `eval` semantics depend on the recipe. By default the code is evaluated
 as a Python expression against the agent's interpreter (numpy is in
@@ -194,6 +207,7 @@ import time
 import traceback
 from typing import Optional
 
+_STREAM_INPUT_LIMIT = 1024 * 1024
 
 
 def _subprocess_env(caller_env: dict | None = None) -> dict:
@@ -403,7 +417,7 @@ def _spawn_pty(args, slave: int, **kwargs) -> subprocess.Popen:
                 os.close(fd)
 
 
-def _start_warmup() -> None:
+def _start_warmup(deadline: Optional[float] = None) -> None:
     """If SANDSTORM_WARMUP_CMD is set, spawn it and wait for the ready handshake.
 
     The warmup process speaks a line-JSON protocol on stdin/stdout. First
@@ -423,6 +437,12 @@ def _start_warmup() -> None:
     except ValueError as e:
         print(f"sandstorm: invalid warmup timeout: {e}", flush=True)
         return
+    ready_deadline = time.monotonic() + timeout
+    if deadline is not None:
+        ready_deadline = min(ready_deadline, deadline)
+        timeout = ready_deadline - time.monotonic()
+        if timeout <= 0:
+            return
     print(f"sandstorm: starting warmup (lang={AGENT_LANG}): {cmd}", flush=True)
     try:
         _warmup_proc = subprocess.Popen(
@@ -443,10 +463,9 @@ def _start_warmup() -> None:
     # Read only one byte after each readiness check: readline() can block
     # forever after select notices an incomplete JSON line.
     try:
-        deadline = time.monotonic() + timeout
         ready_line = bytearray()
         while not ready_line.endswith(b"\n"):
-            remaining = deadline - time.monotonic()
+            remaining = ready_deadline - time.monotonic()
             if remaining <= 0 or not select.select([_warmup_proc.stdout], [], [], remaining)[0]:
                 raise TimeoutError(f"ready handshake exceeded {timeout:g} s")
             chunk = os.read(_warmup_proc.stdout.fileno(), 1)
@@ -477,23 +496,99 @@ def _write_all(fd: int, data: bytes) -> None:
         pending = pending[written:]
 
 
-def _bridge_eval(code: str) -> dict:
+def _warmup_exchange(proc: subprocess.Popen, payload: bytes, deadline: float) -> bytes:
+    """Use one deadline for both pipe backpressure and a complete reply line."""
+    fd = proc.stdin.fileno()
+    os.set_blocking(fd, False)
+    pending = memoryview(payload)
+    while pending:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [fd], [], remaining)[1]:
+            raise TimeoutError("warmup input deadline")
+        try:
+            written = os.write(fd, pending)
+        except BlockingIOError:
+            continue
+        if written <= 0:
+            raise BrokenPipeError("input write made no progress")
+        pending = pending[written:]
+
+    # Keep bytes after a delimiter for the next request, just as readline
+    # does, while reading available chunks instead of blocking on a line.
+    if not hasattr(proc, "_sandstorm_reply_buffer"):
+        proc._sandstorm_reply_buffer = bytearray()
+    buffer = proc._sandstorm_reply_buffer
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("warmup reply deadline")
+        newline = buffer.find(b"\n")
+        if newline >= 0:
+            line = bytes(buffer[:newline + 1])
+            del buffer[:newline + 1]
+            return line
+        if not select.select([proc.stdout], [], [], remaining)[0]:
+            raise TimeoutError("warmup reply deadline")
+        chunk = os.read(proc.stdout.fileno(), 65536)
+        if not chunk:
+            line = bytes(buffer)
+            buffer.clear()
+            return line
+        buffer.extend(chunk)
+
+
+def _bridge_eval(code: str, timeout: Optional[float] = 30) -> dict:
     """Route an `eval` action to the warmup subprocess and return the reply.
 
     Serialised by _warmup_lock so concurrent connections within one VM
     don't interleave on the shared stdin/stdout. Cross-VM concurrency
     is unaffected since each child VM has its own agent + warmup pair.
     """
-    if not _warmup_ready or _warmup_proc is None:
-        return {"error": "warmup not ready", "exit_code": 1}
-    req_id = str(next(_req_id_counter))
-    payload = json.dumps({"id": req_id, "code": code}).encode() + b"\n"
-    with _warmup_lock:
+    global _warmup_proc, _warmup_ready
+    if timeout is None:
+        timeout = 30
+    invalid_timeout = {"error": "warmup timeout must be a finite positive number within the platform timeout range", "exit_code": 1}
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        return invalid_timeout
+    try:
+        timeout = float(timeout)
+    except (OverflowError, ValueError):
+        return invalid_timeout
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > threading.TIMEOUT_MAX:
+        return invalid_timeout
+    deadline = time.monotonic() + timeout
+    timed_out = {"error": f"warmup evaluation timed out after {timeout:g}s", "exit_code": 1}
+    if not _warmup_lock.acquire(timeout=timeout):
+        return timed_out
+    try:
+        # Restart only after acquiring the lock: a waiting caller must not
+        # disturb its owner, and startup shares this request's deadline.
+        if not _warmup_ready or _warmup_proc is None:
+            if not RECIPE_ENV.get("SANDSTORM_WARMUP_CMD"):
+                return {"error": "warmup not ready", "exit_code": 1}
+            _start_warmup(deadline=deadline)
+            if not _warmup_ready or _warmup_proc is None:
+                if time.monotonic() >= deadline:
+                    return timed_out
+                return {"error": "warmup restart did not become ready", "exit_code": 1}
+        proc = _warmup_proc
+        req_id = str(next(_req_id_counter))
+        payload = json.dumps({"id": req_id, "code": code}).encode() + b"\n"
         try:
-            _write_all(_warmup_proc.stdin.fileno(), payload)
-            resp_line = _warmup_proc.stdout.readline()
+            resp_line = _warmup_exchange(proc, payload, deadline)
+        except TimeoutError:
+            # An eventual late reply cannot safely be reused by the next
+            # caller. Retire this helper before releasing the shared lock.
+            _warmup_ready = False
+            _warmup_proc = None
+            _kill_process_group(proc, grace=0.1)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+            return timed_out
         except (BrokenPipeError, OSError) as e:
             return {"error": f"warmup pipe: {e}", "exit_code": 1}
+    finally:
+        _warmup_lock.release()
     if not resp_line:
         return {"error": "warmup closed stdout", "exit_code": 1}
     try:
@@ -662,7 +757,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
 
         elif action == "eval":
             if AGENT_LANG == "node":
-                _send_json(conn, _bridge_eval(cmd["code"]))
+                _send_json(conn, _bridge_eval(cmd["code"], timeout=cmd.get("timeout", 30)))
             else:
                 try:
                     eval_globals = {}
@@ -761,6 +856,8 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                                 continue
                             try:
                                 data = os.read(out_fd, 65536)
+                            except BlockingIOError:
+                                continue
                             except OSError:
                                 break
                             if not data:
@@ -811,8 +908,39 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # Uses select.select on the socket with a timeout so reader_done
             # can interrupt the loop even when the client is idle.
             stdin_closed = False
+            stdin_close_requested = False
+            # A full input pipe must not prevent stop or disconnect handling.
+            # Keep unwritten bytes in order while selecting both descriptors.
+            pending_input = bytearray()
+            input_offset = 0
             try:
+                os.set_blocking(in_fd, False)
                 while not reader_done.is_set():
+                    if pending_input and not stdin_closed:
+                        try:
+                            written = os.write(in_fd, memoryview(pending_input)[input_offset:])
+                            if written <= 0:
+                                raise BrokenPipeError("input write made no progress")
+                            input_offset += written
+                            if input_offset == len(pending_input):
+                                pending_input.clear()
+                                input_offset = 0
+                        except BlockingIOError:
+                            pass
+                        except BrokenPipeError:
+                            stdin_closed = True
+                            in_fd = None
+                            pending_input.clear()
+                            input_offset = 0
+                        except (OSError, ValueError):
+                            break
+                    if stdin_close_requested and not pending_input and not stdin_closed:
+                        try:
+                            proc.stdin.close()
+                        except BrokenPipeError:
+                            pass
+                        stdin_closed = True
+                        in_fd = None
                     # Consume complete lines already buffered from a
                     # previous recv() before selecting the socket. If
                     # the initial request and first input arrived in
@@ -825,7 +953,13 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         # No buffered line — select the socket for the
                         # next recv, with a timeout so reader_done can
                         # interrupt the loop.
-                        r, _, _ = select.select([conn], [], [], 0.5)
+                        # Stop accepting more socket data at the high-water
+                        # mark. Keep draining stdin so the sender can resume.
+                        accepting_input = len(pending_input) - input_offset < _STREAM_INPUT_LIMIT
+                        r, _, _ = select.select(
+                            [conn] if accepting_input else [],
+                            [in_fd] if pending_input else [], [], 0.5,
+                        )
                         if not r:
                             continue  # No data; loop re-checks reader_done.
                         # Readability promises bytes, not a complete JSON
@@ -854,20 +988,18 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                             except ValueError:
                                 pass  # Invalid dimensions must not stop a session.
                         continue
+                    if action_in == "close_stdin":
+                        if not use_pty:
+                            stdin_close_requested = True
+                        continue
                     data = msg.get("in")
-                    if data is not None and isinstance(data, str) and not stdin_closed:
-                        try:
-                            if use_pty:
-                                _write_all(in_fd, data.encode("utf-8"))
-                            else:
-                                proc.stdin.write(data.encode("utf-8"))
-                                proc.stdin.flush()
-                        except BrokenPipeError:
-                            # A command may close its input while still doing
-                            # work. Keep draining output and accepting stop.
-                            stdin_closed = True
-                        except (OSError, ValueError):
-                            break
+                    if data is not None and isinstance(data, str) and not stdin_closed and not stdin_close_requested:
+                        if data:
+                            encoded = data.encode("utf-8")
+                            if input_offset:
+                                del pending_input[:input_offset]
+                                input_offset = 0
+                            pending_input.extend(encoded)
             except Exception:
                 pass
             finally:

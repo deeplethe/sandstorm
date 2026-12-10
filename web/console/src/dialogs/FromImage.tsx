@@ -1,6 +1,6 @@
 // ---- a template from an image ---------------------------------------------------
 // Answered at once: the pull goes on in the table behind this dialog.
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
 import { useEscape } from "../components/hooks";
@@ -10,20 +10,27 @@ export function FromImage({ open, onClose, onStarted }: { open: boolean; onClose
   const [name, setName] = useState(""), [image, setImage] = useState("");
   const [memory, setMemory] = useState("512"), [port, setPort] = useState(""), [args, setArgs] = useState("");
   const [err, setErr] = useState(""), [busy, setBusy] = useState(false);
+  const generation = useRef(0);
   useEscape(open, onClose);
-  useEffect(() => { if (open) { setErr(""); setBusy(false); } }, [open]);
+  useEffect(() => {
+    if (open) { setErr(""); setBusy(false); }
+    return () => { generation.current++; };
+  }, [open]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    const request = generation.current;
     setErr(""); setBusy(true);
     const body: { name: string; image: string; memory_max_mib: number; port?: number; args?: string[] } = { name: name.trim(), image: image.trim(), memory_max_mib: Number(memory) || 512 };
     if (port) body.port = Number(port);
     try {
       if (args.trim()) body.args = commandArgs(args);
       await api("/v1/templates/from-image", body);
+      onStarted();
+      if (request !== generation.current) return;
       setName(""); setImage(""); setPort(""); setArgs("");
-      onStarted(); onClose();
-    } catch (x) { setErr(String((x as Error).message || x)); setBusy(false); }
+      onClose();
+    } catch (x) { if (request === generation.current) { setErr(String((x as Error).message || x)); setBusy(false); } }
   };
 
   return createPortal(
