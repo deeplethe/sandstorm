@@ -24,6 +24,7 @@ Actions:
       then {"out": "$ "} chunks as output arrives
       client sends {"in": "ls\n"} to write to stdin
       client sends {"action": "resize", "rows": 37, "cols": 91} to resize a PTY
+      client sends {"action": "close_stdin"} for input EOF in non-PTY mode
       client sends {"action": "stop"} to terminate
       final message: {"exit_code": 0}
 
@@ -31,6 +32,13 @@ Stream stdin pauses socket reads at a 1 MiB unwritten UTF-8 high-water mark,
 resuming as the child drains input instead of failing a large upload. The
 already received JSON frame can cross that mark; buffered control frames
 are still handled, while later frames share the socket's backpressure.
+
+In non-PTY mode, close_stdin waits for accepted input to drain, closes the
+pipe once, and ignores later input while continuing to return output and
+the exit status. In PTY mode close_stdin is intentionally ignored: the
+master is bidirectional, not a half-closeable input pipe. Clients may send
+the terminal's configured EOF character as ordinary input when its terminal
+mode interprets it, or use stop to terminate the session.
 
 `eval` semantics depend on the recipe. By default the code is evaluated
 as a Python expression against the agent's interpreter (numpy is in
@@ -819,6 +827,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # Uses select.select on the socket with a timeout so reader_done
             # can interrupt the loop even when the client is idle.
             stdin_closed = False
+            stdin_close_requested = False
             # A full input pipe must not prevent stop or disconnect handling.
             # Keep unwritten bytes in order while selecting both descriptors.
             pending_input = bytearray()
@@ -826,7 +835,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             try:
                 os.set_blocking(in_fd, False)
                 while not reader_done.is_set():
-                    if pending_input:
+                    if pending_input and not stdin_closed:
                         try:
                             written = os.write(in_fd, memoryview(pending_input)[input_offset:])
                             if written <= 0:
@@ -839,10 +848,18 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                             pass
                         except BrokenPipeError:
                             stdin_closed = True
+                            in_fd = None
                             pending_input.clear()
                             input_offset = 0
                         except (OSError, ValueError):
                             break
+                    if stdin_close_requested and not pending_input and not stdin_closed:
+                        try:
+                            proc.stdin.close()
+                        except BrokenPipeError:
+                            pass
+                        stdin_closed = True
+                        in_fd = None
                     # Consume complete lines already buffered from a
                     # previous recv() before selecting the socket. If
                     # the initial request and first input arrived in
@@ -890,8 +907,12 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                             except ValueError:
                                 pass  # Invalid dimensions must not stop a session.
                         continue
+                    if action_in == "close_stdin":
+                        if not use_pty:
+                            stdin_close_requested = True
+                        continue
                     data = msg.get("in")
-                    if data is not None and isinstance(data, str) and not stdin_closed:
+                    if data is not None and isinstance(data, str) and not stdin_closed and not stdin_close_requested:
                         if data:
                             encoded = data.encode("utf-8")
                             if input_offset:

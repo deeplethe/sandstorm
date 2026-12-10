@@ -257,6 +257,119 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
                 b.close()
                 handler.join(5)
 
+    def test_explicit_stdin_close_allows_a_command_to_finish_its_input(self):
+        a, b = self._make_pair()
+        b.settimeout(2)
+        handler = self._start_handle(a)
+        command = {"action": "stream", "args": [sys.executable, "-c",
+                   "import sys; print(sys.stdin.read().upper(), end=''); sys.exit(7)"], "pty": False}
+        frames = [command, {"in": "hello stdin\n"}, {"action": "close_stdin"},
+                  {"action": "close_stdin"}, {"in": "ignored after EOF"}]
+        b.sendall("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+        output, leftover = "", b""
+        try:
+            while True:
+                message, leftover = self._read_json_line(b, leftover)
+                self.assertIsNotNone(message)
+                output += message.get("out", "")
+                if "exit_code" in message:
+                    self.assertEqual(message["exit_code"], 7)
+                    break
+            self.assertEqual(output, "HELLO STDIN\n")
+        finally:
+            try:
+                b.sendall(b'{"action":"stop"}\n')
+            except OSError:
+                pass
+            b.close()
+            handler.join(5)
+        self.assertFalse(handler.is_alive())
+
+    def test_large_input_drains_before_stdin_close_without_later_fd_writes(self):
+        piece = "payload\n" * (64 * 1024)
+        payload = (piece * 16).encode()
+        expected = {"bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+        input_fd = None
+        input_stream = None
+        written_bytes = 0
+        closes = []
+        writes_after_close = []
+        original_popen = self.module.subprocess.Popen
+        original_write = self.module.os.write
+
+        class TrackedStdin:
+            def fileno(self):
+                return input_stream.fileno()
+
+            def close(self):
+                if not input_stream.closed:
+                    closes.append(written_bytes)
+                input_stream.close()
+
+        def popen(*args, **kwargs):
+            nonlocal input_fd, input_stream
+            proc = original_popen(*args, **kwargs)
+            input_stream = proc.stdin
+            input_fd = input_stream.fileno()
+            proc.stdin = TrackedStdin()
+            return proc
+
+        def write(fd, data):
+            nonlocal written_bytes
+            if fd == input_fd and input_stream.closed:
+                writes_after_close.append(len(data))
+            count = original_write(fd, data)
+            if fd == input_fd:
+                written_bytes += count
+            return count
+
+        a, b = self._make_pair()
+        pid = None
+        with patch.object(self.module.subprocess, "Popen", popen), patch.object(self.module.os, "write", write):
+            handler = self._start_handle(a)
+            code = (
+                "import hashlib,json,os,sys,time\n"
+                "print('READY', flush=True)\n"
+                "digest = hashlib.sha256(); total = 0\n"
+                "while True:\n"
+                "    data = os.read(0, 4096)\n"
+                "    if not data: break\n"
+                "    digest.update(data); total += len(data); time.sleep(.001)\n"
+                "print(json.dumps({'bytes': total, 'sha256': digest.hexdigest()}), flush=True)\n"
+                "sys.exit(7)\n"
+            )
+            try:
+                b.sendall((json.dumps({"action": "stream", "args": [sys.executable, "-c", code], "pty": False}) + "\n").encode())
+                started, leftover = self._read_json_line(b)
+                pid = started["pid"]
+                output = ""
+                while "READY" not in output:
+                    message, leftover = self._read_json_line(b, leftover)
+                    self.assertIsNotNone(message)
+                    output += message.get("out", "")
+                frame = (json.dumps({"in": piece}) + "\n").encode()
+                for _ in range(16):
+                    b.sendall(frame)
+                frames = [{"action": "close_stdin"}, {"in": "ignored after EOF"}, {"action": "close_stdin"}]
+                b.sendall("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+                output = ""
+                while True:
+                    message, leftover = self._read_json_line(b, leftover)
+                    self.assertIsNotNone(message)
+                    output += message.get("out", "")
+                    if "exit_code" in message:
+                        self.assertEqual(message, {"exit_code": 7})
+                        break
+                self.assertEqual(json.loads(output), expected)
+            finally:
+                if pid is not None and _pid_alive(pid):
+                    os.killpg(pid, signal.SIGKILL)
+                b.close()
+                handler.join(5)
+        self.assertFalse(handler.is_alive())
+        self.assertEqual(closes, [len(payload)], "stdin must close once, after every accepted byte is written")
+        self.assertEqual(writes_after_close, [], "a closed descriptor must never receive a later write")
+
     def test_partial_input_does_not_hold_an_exited_process_open(self):
         a, b = self._make_pair()
         handler = self._start_handle(a)
@@ -805,6 +918,19 @@ class TestPtyStream(unittest.TestCase):
         output, status = self.output(receive)
         self.assertEqual(status, 0)
         self.assertIn("37 91", output)
+
+    def test_close_stdin_does_not_half_close_a_pty(self):
+        code = "import os,tty; tty.setraw(0); print('READY',flush=True); os.write(1,os.read(0,1))"
+        send, receive = self.stream([sys.executable, "-c", code])
+        output = ""
+        while "READY" not in output:
+            message = receive()
+            output += message.get("out", "")
+        send({"action": "close_stdin"})
+        send({"in": "K"})
+        output, status = self.output(receive)
+        self.assertEqual(status, 0)
+        self.assertEqual(output, "K")
 
     def test_resize_updates_dimensions_and_delivers_sigwinch(self):
         code = ("import os,signal,sys\n"
