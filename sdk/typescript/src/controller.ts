@@ -1,4 +1,7 @@
 import type {
+  NodeInfo,
+  ImageTemplateOptions,
+  TemplatePull,
   BranchOptions,
   EgressPolicy,
   EvalResult,
@@ -192,7 +195,7 @@ export class Controller {
     this.caFile = opts.caFile ?? (envCa || undefined);
     this.fetchImpl =
       opts.fetch ??
-      (this.caFile && base.startsWith("https://")
+      (this.caFile && base.toLowerCase().startsWith("https://")
         ? fetchWithCa(this.caFile)
         : globalThis.fetch);
     if (typeof this.fetchImpl !== "function") {
@@ -202,11 +205,32 @@ export class Controller {
     }
   }
 
+  /** Discover nodes and current admission refusals before selecting placement. */
+  async listNodes(): Promise<NodeInfo[]> {
+    return this.request<NodeInfo[]>("GET", "/v1/nodes");
+  }
+
   // --- templates ----------------------------------------------------
 
   /** The names of the registered templates. */
   async listTemplates(): Promise<string[]> {
     return this.request<string[]>("GET", "/v1/templates");
+  }
+
+  /** Start importing a public image on the nodes; inspect progress separately. */
+  async pullTemplate(options: ImageTemplateOptions): Promise<{ name: string; image: string }> {
+    const body: Record<string, unknown> = { name: options.name, image: options.image };
+    for (const [key, value] of Object.entries({
+      memory_max_mib: options.memoryMaxMib, args: options.args, env: options.env, port: options.port,
+    })) {
+      if (value !== undefined) body[key] = value;
+    }
+    return this.request("POST", "/v1/templates/from-image", body);
+  }
+
+  /** Read readiness and per-node failures for imported image templates. */
+  async listTemplatePulls(): Promise<TemplatePull[]> {
+    return this.request<TemplatePull[]>("GET", "/v1/templates/pulls");
   }
 
   // --- snapshots ----------------------------------------------------
@@ -429,8 +453,23 @@ export class Controller {
     // A header, not the path or query: this is a secret, and a query string
     // ends up in logs and in Referer.
     if (sandboxToken) headers[SANDBOX_TOKEN_HEADER] = sandboxToken;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error("Controller: request timeout must be finite and non-negative");
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const deadline = performance.now() + timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimeout = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        controller.abort();
+      } else {
+        // Node clamps larger delays to 1 ms. Re-arm against the monotonic
+        // deadline so long command budgets survive that timer limit.
+        timer = setTimeout(armTimeout, Math.min(remaining, 2 ** 31 - 1));
+      }
+    };
+    timer = setTimeout(armTimeout, Math.min(timeoutMs, 2 ** 31 - 1));
     try {
       const resp = await this.fetchImpl(url, {
         method,

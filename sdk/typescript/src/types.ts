@@ -35,6 +35,42 @@ export interface SnapshotDetail extends SnapshotInfo {
   children: number;
 }
 
+/** A node as currently observed by the master; creation rechecks admission. */
+export interface NodeInfo {
+  id: string;
+  pool: string;
+  fingerprint: string;
+  max_sandboxes: number;
+  connected: boolean;
+  last_seen_at: number;
+  free_mib: number;
+  psi_some_avg10: number;
+  /** Present when the node would currently refuse a new sandbox. */
+  not_admitting?: string;
+}
+
+/** Public image import overrides; omitted fields retain server/image defaults. */
+export interface ImageTemplateOptions {
+  name: string;
+  image: string;
+  memoryMaxMib?: number;
+  args?: string[];
+  env?: string[];
+  port?: number;
+}
+
+export interface TemplatePull {
+  name: string;
+  image: string;
+  /** Whether the master's template is ready for sandbox creation. */
+  ready: boolean;
+  nodes: Array<{
+    node_id: string;
+    state: "pulling" | "ready" | "failed";
+    error?: string;
+  }>;
+}
+
 export interface SandboxInfo {
   id: string;
   /** Only on the response that created it, so keep it. */
