@@ -222,7 +222,11 @@ need no Docker, and a node that joins later pulls it too.
 | `memory_max_mib` | Memory ceiling. 512 by default |
 | `args` | What to run, in place of the image's `Entrypoint` and `Cmd` |
 | `env` | Added to the image's `Env` |
-| `port` | In place of the lowest port the image exposes |
+| `port` | In place of the lowest TCP port the image exposes |
+
+Only TCP ports supply an image's default destination for the HTTP gateway.
+When an image exposes no TCP port, sandbox creation uses the usual default
+port (8080) unless `port` is set explicitly.
 
 Answers `202` at once. A sandbox can start as soon as one node has it, on the
 nodes that do, and until then `POST /v1/sandboxes` answers `409`. Sent again with
