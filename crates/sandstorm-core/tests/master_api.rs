@@ -3884,6 +3884,123 @@ async fn a_template_comes_from_an_image() {
     }
 }
 
+/// Pull and cache actual image metadata, then carry the report through the
+/// master's HTTP API. This exercises configuration only, without a runtime.
+#[tokio::test]
+async fn image_tcp_ports_reach_sandbox_creation() {
+    use axum::{routing::get, Json, Router};
+    use sandstorm_core::node::images::Pulls;
+    use sha2::Digest;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    for (ports, override_port, image_port, sandbox_port) in [
+        (
+            serde_json::json!({"53/udp": {}, "9000/tcp": {}, "8000/tcp": {}}),
+            None,
+            Some(8000),
+            8000,
+        ),
+        (
+            serde_json::json!({"53/udp": {}}),
+            None,
+            None,
+            sandstorm_core::master::DEFAULT_SANDBOX_PORT,
+        ),
+        (
+            serde_json::json!({"53/udp": {}, "9000/tcp": {}}),
+            Some(7000),
+            Some(9000),
+            7000,
+        ),
+    ] {
+        let config = serde_json::to_vec(&serde_json::json!({
+            "config": {"Entrypoint": ["/app/server"], "ExposedPorts": ports}
+        }))
+        .unwrap();
+        let digest = format!("sha256:{:x}", sha2::Sha256::digest(&config));
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "config": {"digest": digest, "size": config.len()},
+            "layers": [],
+        });
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let registry = Router::new()
+            .route(
+                "/v2/test/manifests/latest",
+                get(move || {
+                    let manifest = manifest.clone();
+                    async move { Json(manifest) }
+                }),
+            )
+            .route(
+                &format!("/v2/test/blobs/{digest}"),
+                get(move || {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let config = config.clone();
+                    async move { config }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let image = format!("{}/test:latest", listener.local_addr().unwrap());
+        let registry = tokio::spawn(async move { axum::serve(listener, registry).await.unwrap() });
+
+        let h = start().await;
+        register(&h, "bm-1", "default").await;
+        let mut request = serde_json::json!({"name": "service", "image": image});
+        if let Some(port) = override_port {
+            request["port"] = serde_json::json!(port);
+        }
+        assert_eq!(from_image(&h, request).await.status(), 202);
+
+        let root = h._td.path().join("templates/service/rootfs");
+        let pull = Arc::new(Pulls::default());
+        pull.ensure("service", &image, 1, &root);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while pull.busy() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("local image pull completed");
+        let report = pull.report();
+        assert!(report[0].error.is_none(), "{:?}", report[0].error);
+        assert_eq!(report[0].config.as_ref().unwrap().port, image_port);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        // A fresh pull manager reads image.json beside the rootfs, as after
+        // a node restart, rather than querying the registry again.
+        let cached = Arc::new(Pulls::default());
+        cached.ensure("service", &image, 1, &root);
+        assert!(!cached.busy());
+        assert_eq!(
+            serde_json::to_value(cached.report()).unwrap(),
+            serde_json::to_value(report).unwrap()
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        poll_pulls(&h, "bm-1", &["service"], cached.report()).await;
+
+        let created = reqwest::Client::new()
+            .post(format!("{}/v1/sandboxes", h.base))
+            .json(&serde_json::json!({"template": "service"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        let created: serde_json::Value = created.json().await.unwrap();
+        assert_eq!(created["port"], sandbox_port);
+        match poll_pulls(&h, "bm-1", &["service"], vec![])
+            .await
+            .as_slice()
+        {
+            [Command::Create { port, .. }] => assert_eq!(*port, sandbox_port),
+            other => panic!("expected a create, got {other:?}"),
+        }
+        registry.abort();
+    }
+}
+
 /// A failed pull is not retried on its own, and is when asked. The outcome
 /// of the old attempt must not be taken for the new one's.
 #[tokio::test]

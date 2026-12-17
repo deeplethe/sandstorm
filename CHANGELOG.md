@@ -4,6 +4,14 @@ Notable changes per release. Sandstorm follows [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html) once it reaches
 1.0; until then, the minor version can break compatibility.
 
+## Unreleased
+
+Warm-runtime evaluations now have a default 30-second deadline, including
+requests from older clients that omit `timeout`. A numeric timeout overrides
+it, and `null` uses the default. A timed-out helper is retired; the next eval
+starts a fresh helper within that request's budget, so later evaluations can
+recover without accepting a late reply from the old process.
+
 ## v0.6.0 - 2026-11-02
 
 The first release as Sandstorm, and a different program from v0.5: one binary

@@ -123,3 +123,90 @@ Pre-alpha. Currently supports:
 Not yet:
 - `sandbox.files.read/write` — filesystem operations
 - Streaming output
+
+## Network policy
+
+Pass `egress={"internet": False, "allow": ["10.1.0.0/16"]}` when creating a
+`Sandbox`, or through `Controller.create_sandbox` / `spawn_sandboxes`, to
+override the master's default. `sandbox.set_egress({"allow": []})` clears
+the allow list while retaining fields omitted from the change. The
+controller also exposes `get_default_egress` and `set_default_egress`; a
+default change affects only subsequently created sandboxes. The master
+validates the IPv4/CIDR entries and applies policy changes on the node.
+
+### Placement and attachments
+
+`Sandbox` and `Controller.create_sandbox` accept `node_id` or `pool` to
+constrain placement, `backend="gvisor"` or `"firecracker"` for a template,
+`port` for the gateway's default destination, `volume` for a named volume,
+and `sandbox_id` for a caller-chosen id. Omitted options keep the master's
+existing defaults; the master validates compatibility and capacity.
+
+```python
+with Sandbox("python", node_id="node-a", backend="gvisor", port=9000,
+             volume="workspace") as sb:
+    print(sb.commands.run("pwd").stdout)
+```
+
+### Controlling lifecycle and retrying failed starts
+
+`sb.set_tier("frozen")`, `sb.set_tier("snapshot")`, and
+`sb.set_tier("detached")` request the corresponding lifecycle tier.
+`sb.touch()` marks the sandbox used and requests a return to hot. These
+operations update the desired state; the node carries out the transition
+asynchronously, and the sandbox's access token is retained.
+
+For sandboxes managed directly, use `Controller.set_sandbox_tier(id, tier)`.
+After correcting the cause of a quarantined start, call
+`Controller.retry_sandbox(id)` to clear the failure and allow another attempt.
+
+### Querying a large fleet
+
+Filter and page on the master to avoid downloading every sandbox:
+
+```python
+page = master.list_sandboxes(tier="snapshot", node_id="node-a",
+                             query="worker", failing=True, limit=50, offset=0)
+```
+
+`query` matches the id or template name. Omit all options to retain the
+original full-list behavior. Advance `offset` to request another page.
+
+## Inspecting a snapshot
+
+`master.get_snapshot(tag)` returns the snapshot metadata and its current
+`children` count. Use it to see which checkpoint is still in use before
+calling `delete_snapshot`. The master remains authoritative: a concurrent
+fork can make deletion return 409 after a zero count was observed.
+
+```python
+checkpoint = master.get_snapshot("checkpoint-1")
+print(checkpoint["size_bytes"], checkpoint["children"])
+```
+
+## Discovering placement targets
+
+`master.list_nodes()` returns the fleet's node IDs, pools, connectivity,
+capacity, memory pressure and optional `not_admitting` reason. Use the result
+with `node_id` or `pool` when creating a sandbox. Availability can change;
+the master checks placement again at creation.
+
+```python
+for node in master.list_nodes():
+    print(node["id"], node["pool"], node.get("not_admitting"))
+```
+
+## Importing an image template
+
+```python
+master.pull_template("worker", "python:3.12", memory_max_mib=1024)
+for pull in master.list_template_pulls():
+    print(pull["name"], pull["ready"], pull["nodes"])
+```
+
+Import returns as soon as the master accepts it. Nodes pull asynchronously;
+inspect `ready` and the per-node `state`/`error` before placing work. Public
+images are supported. Optional `args`, `env` and `port` override image config;
+omitting them preserves server and image defaults. Repeating the same image
+template request starts another attempt. A name owned by a non-image template
+raises `ControllerError` with status 409.

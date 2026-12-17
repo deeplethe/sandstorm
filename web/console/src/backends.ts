@@ -73,8 +73,9 @@ export function bootstrapFields(o: InstallOpts): { backend: BackendChoice; fc_ke
 }
 
 /** The line that installs a node listening for the master. */
-export function listenCommand(origin: string, o: InstallOpts): string {
-  return `curl -sSfL -k ${origin}/install.sh | sudo SANDSTORM_MASTER_URL=${origin} \\\n    SANDSTORM_LISTEN=0.0.0.0:80${installEnv(o)} sh`;
+export function listenCommand(origin: string, o: InstallOpts, caFile: string): string {
+  if (!caFile || pathProblem(caFile)) throw new Error("A valid absolute CA bundle path is required.");
+  return `curl -sSfL --cacert ${caFile} ${origin}/install.sh | sudo SANDSTORM_MASTER_URL=${origin} \\\n    SANDSTORM_CA=${caFile} SANDSTORM_LISTEN=0.0.0.0:80${installEnv(o)} sh`;
 }
 
 /** What the installer will do about the backend, said before it is run. */

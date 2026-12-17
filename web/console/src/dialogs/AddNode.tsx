@@ -4,7 +4,7 @@
 // installed listening and handed over with its pairing code. Either way the
 // backend is chosen here and carried into the command, and the installer
 // checks the machine can run it before it installs anything.
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AddedNode, BootstrapView } from "../types";
 import { api, ApiError } from "../api";
@@ -43,19 +43,27 @@ export function AddNode({ open, onClose }: { open: boolean; onClose: () => void 
   const [ok, setOk] = useState(""), [busy, setBusy] = useState(false);
   const [backend, setBackend] = useState<BackendChoice>("auto");
   const [fcKernel, setFcKernel] = useState(""), [stateDir, setStateDir] = useState("");
+  const commandRequest = useRef(0);
+  useEffect(() => { commandRequest.current++; return () => { commandRequest.current++; }; }, [open]);
+  const [caFile, setCaFile] = useState("/etc/sandstorm/ca.pem");
   useEscape(open, onClose);
 
   const opts: InstallOpts = { backend, fcKernel: fcKernel.trim(), stateDir: stateDir.trim() };
   const kernelHint = pathProblem(opts.fcKernel), dirHint = pathProblem(opts.stateDir);
-  const pathsOk = !kernelHint && !dirHint;
+  const caHint = caFile.trim() ? pathProblem(caFile.trim()) : "An absolute path to the master’s CA bundle on the node.";
+  const pathsOk = !kernelHint && !dirHint && (!listen || !caHint);
   const pairingFile = `${opts.stateDir || "/var/lib/sandstorm"}/pki/node/pairing-code`;
   // A command already made says what was chosen when it was made.
-  const choose = (f: () => void) => { f(); setMint(null); };
+  const choose = (f: () => void) => { commandRequest.current++; f(); setMint(null); };
   const tab = (l: boolean) => { setListen(l); setErr(""); };
   const makeCommand = async () => {
+    const request = ++commandRequest.current;
     setErr("");
-    try { setMint(await api<BootstrapView>("/v1/node-bootstrap", { ttl_secs: 900, master_url: location.origin, ...bootstrapFields(opts) })); }
-    catch (e) { setErr(<><b>Could not make a command.</b><details><summary>Details</summary><code>{String((e as Error).message || e)}</code></details></>); }
+    try {
+      const result = await api<BootstrapView>("/v1/node-bootstrap", { ttl_secs: 900, master_url: location.origin, ...bootstrapFields(opts) });
+      if (request === commandRequest.current) setMint(result);
+    }
+    catch (e) { if (request === commandRequest.current) setErr(<><b>Could not make a command.</b><details><summary>Details</summary><code>{String((e as Error).message || e)}</code></details></>); }
   };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -111,7 +119,11 @@ export function AddNode({ open, onClose }: { open: boolean; onClose: () => void 
         </div>
         <div hidden={!listen}>
           <p>For a machine the master can connect to. Install the node listening on it, then give the master its address and pairing code.</p>
-          <pre>{pathsOk ? listenCommand(location.origin, opts) : "Fix the path above to see the command."}</pre>
+          <label htmlFor="addCa">Master CA bundle on the node</label>
+          <input id="addCa" className={caHint ? "invalid" : undefined} value={caFile} onChange={(e) => setCaFile(e.target.value)} />
+          <div className="hint" hidden={!caHint}>{caHint}</div>
+          <div className="note">Copy the master's pki/ca.pem to this path on the node before running the command. It verifies both the installer and the binary download.</div>
+          <pre>{pathsOk && !caHint ? listenCommand(location.origin, opts, caFile.trim()) : "Fix the path above to see the command."}</pre>
           <div className="note">The install prints where the pairing code is: <code>sudo cat {pairingFile}</code></div>
           <label htmlFor="addAddr">Address the master can reach</label>
           <input id="addAddr" className={addrHint ? "invalid" : undefined} placeholder="10.0.0.5 or 10.0.0.5:80" value={addr} onChange={(e) => { setAddr(e.target.value); setAddrHint(""); }} />

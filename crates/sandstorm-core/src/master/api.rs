@@ -3772,7 +3772,7 @@ struct NewImageTemplate {
     /// Added to the image's `Env`.
     #[serde(default)]
     env: Vec<String>,
-    /// In place of the lowest port the image exposes.
+    /// In place of the lowest TCP port the image exposes.
     #[serde(default)]
     port: Option<u16>,
 }
