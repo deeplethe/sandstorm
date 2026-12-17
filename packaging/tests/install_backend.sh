@@ -50,7 +50,10 @@ EOF
 #!/bin/sh
 if [ "\$1" = dgst ]; then cat >/dev/null; echo "SHA2-256(stdin)= $PIN"; else cat "\$3"; fi
 EOF
-  printf '#!/bin/sh\nexit 0\n' > "$T/stub/systemctl"
+  cat > "$T/stub/systemctl" <<EOF
+#!/bin/sh
+echo "\$*" >> "$T/systemctl.calls"
+EOF
   printf '#!/bin/sh\necho 0\n' > "$T/stub/id"
   cat > "$T/stub/chmod" <<EOF
 #!/bin/sh
@@ -117,6 +120,8 @@ run SANDSTORM_BACKEND=gvisor SANDSTORM_RUNSC="$T/runsc"
 check "gvisor with runsc installs" [ "$code" = 0 ]
 check "  writes the token only into a private file" test ! -e "$T/token-readable-before-chmod"
 check "  keeps the token file private" test "$(stat -c %a "$T/root/sandstorm-node.service.d/token.conf")" = 600
+check "  enables the unit on boot" grep -qx 'enable sandstorm-node.service' "$T/systemctl.calls"
+check "  restarts an existing node onto the installed binary" grep -qx 'restart sandstorm-node.service' "$T/systemctl.calls"
 check "  the node's own preflight ran for runsc" grep -q -- "--backend runsc --runsc $T/runsc" "$T/preflight.args"
 check "  the backend file says runsc" backend_is runsc
 check "  the unit reads the backend file" unit_has "--backend-file \"$T/state/backend\""
