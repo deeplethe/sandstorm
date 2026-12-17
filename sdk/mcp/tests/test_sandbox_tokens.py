@@ -14,21 +14,25 @@ def requests(monkeypatch):
     def handle(request):
         recorded.append(request)
         assert request.headers['Authorization'] == 'Bearer api-token'
-        assert request.extensions['timeout']['read'] == server.HTTP_TIMEOUT
         token = request.headers.get('x-sandstorm-sandbox-token')
         if token:
             assert token not in str(request.url)
             assert token not in request.content.decode()
         if request.url.path.endswith(('/exec', '/eval', '/ping')):
             sandbox_id = request.url.path.split('/')[3]
+            args = json.loads(request.content).get('args', []) if request.url.path.endswith('/exec') else []
+            watching_log = args[:2] == ['sh', '-c'] and args[3:4] == ['wait_for_text']
+            if watching_log:
+                assert 0 < request.extensions['timeout']['read'] <= server.HTTP_TIMEOUT
+            else:
+                assert request.extensions['timeout']['read'] == server.HTTP_TIMEOUT
             if request.headers.get('x-sandstorm-sandbox-token') != f'{sandbox_id}-token':
                 return httpx.Response(401, json={'error': 'unauthorized'})
             count = sum(r.url.path == request.url.path for r in recorded)
-            args = json.loads(request.content).get('args', []) if request.url.path.endswith('/exec') else []
-            watching_log = args[:2] == ['sh', '-c'] and args[3:4] == ['wait_for_text']
             return httpx.Response(200, json={'stdout': 'ready' if count > 1 else 'pending',
                                            'stderr': '', 'exit_code': int(watching_log and count == 1),
                                            'result': '4'})
+        assert request.extensions['timeout']['read'] == server.HTTP_TIMEOUT
         assert 'x-sandstorm-sandbox-token' not in request.headers
         return httpx.Response(200, json=[])
 

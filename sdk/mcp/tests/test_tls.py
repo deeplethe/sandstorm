@@ -155,3 +155,10 @@ def test_a_plain_http_master_does_not_read_the_ca(monkeypatch, tmp_path):
     monkeypatch.setattr(server, 'SANDSTORM_URL', 'http://127.0.0.1:8889')
     monkeypatch.setattr(server, 'SANDSTORM_CA', str(tmp_path / 'absent.pem'))
     assert server._ssl_context() is None
+
+
+@pytest.mark.parametrize("scheme", ["HTTPS", "hTtPs"])
+def test_mixed_case_https_uses_the_configured_ca(master, pki, monkeypatch, scheme):
+    point_at(monkeypatch, master.url.replace("https", scheme, 1), pki / "ca.pem")
+    assert server.list_snapshots() == [{"tag": "py"}]
+    assert master.tokens == ["Bearer api-token"]

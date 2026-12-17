@@ -44,6 +44,13 @@ _BRANCH_TIMEOUT = 185.0
 SANDBOX_TOKEN_HEADER = "X-Sandstorm-Sandbox-Token"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Both the API bearer and sandbox token belong to this master.
+        # urllib otherwise copies these headers to redirected hosts.
+        return None
+
+
 class ControllerError(RuntimeError):
     """Raised on non-2xx responses from the master.
 
@@ -110,11 +117,23 @@ class Controller:
         # Built once: loading a PEM per request is wasted work, and the
         # context is what carries the private CA.
         self._ssl_context: Optional[ssl.SSLContext] = None
-        if self.base_url.startswith("https://"):
+        if self.base_url.lower().startswith("https://"):
             # cafile= replaces the default trust store rather than adding
             # to it, which is what we want: the master's CA is the only
             # issuer that should be able to sign for it.
             self._ssl_context = ssl.create_default_context(cafile=self.ca_file)
+        self._opener = urllib.request.build_opener(
+            _NoRedirect(), urllib.request.HTTPSHandler(context=self._ssl_context),
+        )
+
+    def list_nodes(self) -> list[dict]:
+        """Discover fleet nodes and their current placement availability.
+
+        ``connected`` and optional ``not_admitting`` describe availability;
+        ``pool`` and ``id`` can be passed to sandbox creation. Placement is
+        still checked by the master when the sandbox is created.
+        """
+        return self._request("GET", "/v1/nodes")
 
     # --- templates ------------------------------------------------
 
@@ -122,11 +141,42 @@ class Controller:
         """``GET /v1/templates`` — the names of the registered templates."""
         return self._request("GET", "/v1/templates")
 
+    def pull_template(
+        self, name: str, image: str, *, memory_max_mib: Optional[int] = None,
+        args: Optional[list[str]] = None, env: Optional[list[str]] = None,
+        port: Optional[int] = None,
+    ) -> dict:
+        """Ask nodes to import a public image as a template, without waiting.
+
+        Omitted overrides use the master's defaults and the image's config.
+        Use ``list_template_pulls`` to observe readiness and node failures.
+        Repeating an image template request starts another pull attempt.
+        """
+        body: dict[str, Any] = {"name": name, "image": image}
+        for key, value in {"memory_max_mib": memory_max_mib, "args": args,
+                           "env": env, "port": port}.items():
+            if value is not None:
+                body[key] = value
+        return self._request("POST", "/v1/templates/from-image", body)
+
+    def list_template_pulls(self) -> list[dict]:
+        """Read template readiness and each node's pulling/ready/failed state."""
+        return self._request("GET", "/v1/templates/pulls")
+
     # --- snapshots ------------------------------------------------
 
     def list_snapshots(self) -> list[dict]:
         """``GET /v1/snapshots`` — every snapshot known to the daemon."""
         return self._request("GET", "/v1/snapshots")
+
+    def get_snapshot(self, tag: str) -> dict:
+        """Read one snapshot and the number of sandboxes still forked from it.
+
+        A snapshot with children cannot be deleted. The count is a current
+        observation; a later delete can still report a concurrent change.
+        """
+        encoded_tag = urllib.parse.quote(tag, safe="")
+        return self._request("GET", f"/v1/snapshots/{encoded_tag}/info")
 
     def delete_snapshot(self, tag: str) -> None:
         """``DELETE /v1/snapshots/:tag`` — drop both registry and disk files."""
@@ -140,6 +190,14 @@ class Controller:
         template: Optional[str] = None,
         snapshot_tag: Optional[str] = None,
         memory_limit_mib: Optional[int] = None,
+        egress: Optional[dict] = None,
+        *,
+        sandbox_id: Optional[str] = None,
+        pool: Optional[str] = None,
+        node_id: Optional[str] = None,
+        backend: Optional[str] = None,
+        port: Optional[int] = None,
+        volume: Optional[str] = None,
     ) -> dict:
         """``POST /v1/sandboxes`` — one sandbox from a template or a tag.
 
@@ -155,6 +213,14 @@ class Controller:
             body["snapshot_tag"] = snapshot_tag
         if memory_limit_mib is not None:
             body["memory_limit_mib"] = memory_limit_mib
+        if egress is not None:
+            body["egress"] = egress
+        for key, value in {
+            "id": sandbox_id, "pool": pool, "node_id": node_id,
+            "backend": backend, "port": port, "volume": volume,
+        }.items():
+            if value is not None:
+                body[key] = value
         return self._request("POST", "/v1/sandboxes", body)
 
     def spawn_sandboxes(
@@ -163,6 +229,7 @@ class Controller:
         n: int = 1,
         per_child_netns: bool = False,
         memory_limit_mib: Optional[int] = None,
+        egress: Optional[dict] = None,
     ) -> list[dict]:
         """``POST /v1/sandboxes`` — fork N children from a snapshot tag.
 
@@ -177,11 +244,30 @@ class Controller:
         }
         if memory_limit_mib is not None:
             body["memory_limit_mib"] = memory_limit_mib
+        if egress is not None:
+            body["egress"] = egress
         return self._request("POST", "/v1/sandboxes", body)
 
-    def list_sandboxes(self) -> list[dict]:
-        """``GET /v1/sandboxes`` — every live sandbox the daemon tracks."""
-        return self._request("GET", "/v1/sandboxes")
+    def list_sandboxes(
+        self, *, tier: Optional[str] = None, node_id: Optional[str] = None,
+        query: Optional[str] = None, failing: Optional[bool] = None,
+        limit: Optional[int] = None, offset: Optional[int] = None,
+    ) -> list[dict]:
+        """List sandboxes, optionally filtering and paging on the master.
+
+        With no arguments this returns the full list as before. ``query``
+        matches an id or template name; ``failing`` selects rows with errors.
+        ``limit`` and ``offset`` avoid transferring the entire fleet.
+        """
+        params = {
+            key: value for key, value in {
+                "tier": tier, "node": node_id, "q": query,
+                "failing": str(failing).lower() if failing is not None else None,
+                "limit": limit, "offset": offset,
+            }.items() if value is not None
+        }
+        suffix = "?" + urllib.parse.urlencode(params) if params else ""
+        return self._request("GET", "/v1/sandboxes" + suffix)
 
     def get_sandbox(self, sandbox_id: str, *, timeout: Optional[float] = None) -> dict:
         """``GET /v1/sandboxes/:id`` — one sandbox's metadata.
@@ -189,15 +275,15 @@ class Controller:
         ``timeout``, in seconds, overrides the controller's HTTP timeout for
         this request.
         """
-        return self._request("GET", f"/v1/sandboxes/{sandbox_id}", timeout=timeout)
+        return self._request("GET", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}", timeout=timeout)
 
     def kill_sandbox(self, sandbox_id: str) -> None:
         """``DELETE /v1/sandboxes/:id`` — terminate one sandbox."""
-        self._request("DELETE", f"/v1/sandboxes/{sandbox_id}")
+        self._request("DELETE", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}")
 
     def touch_sandbox(self, sandbox_id: str) -> dict:
         """``POST /v1/sandboxes/:id/touch`` — mark it used, which brings it back to hot."""
-        return self._request("POST", f"/v1/sandboxes/{sandbox_id}/touch")
+        return self._request("POST", f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/touch")
 
     def branch_sandbox(self, sandbox_id: str, tag: str) -> dict:
         """``POST /v1/sandboxes/:id/branch`` — checkpoint it into a new tag.
@@ -212,10 +298,24 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/branch",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/branch",
             {"tag": tag},
             timeout=max(self.timeout, _BRANCH_TIMEOUT),
         )
+
+    def set_sandbox_tier(self, sandbox_id: str, tier: str) -> dict:
+        """Request ``hot``, ``frozen``, ``snapshot`` or ``detached``.
+
+        The response records desired state; the node performs the transition
+        asynchronously. The master validates the requested tier.
+        """
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/tier", {"tier": tier})
+
+    def retry_sandbox(self, sandbox_id: str) -> dict:
+        """Clear a failed sandbox's quarantine so its node can try again."""
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/retry")
 
     def exec_command(
         self,
@@ -235,7 +335,7 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/exec",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/exec",
             {"args": args, "timeout_secs": timeout_secs},
             sandbox_token=sandbox_token,
             timeout=self._command_timeout(timeout_secs),
@@ -255,7 +355,7 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/eval",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/eval",
             {"code": code, "timeout_secs": timeout_secs},
             sandbox_token=sandbox_token,
             timeout=self._command_timeout(timeout_secs),
@@ -268,9 +368,24 @@ class Controller:
         """
         return self._request(
             "POST",
-            f"/v1/sandboxes/{sandbox_id}/ping",
+            f"/v1/sandboxes/{urllib.parse.quote(sandbox_id, safe='')}/ping",
             sandbox_token=sandbox_token,
         )
+
+    # --- network policy --------------------------------------------------
+
+    def get_default_egress(self) -> dict:
+        """Read the network policy used by new sandboxes without an override."""
+        return self._request("GET", "/v1/egress")
+
+    def set_default_egress(self, changes: dict) -> dict:
+        """Replace only the named policy fields, for future sandboxes."""
+        return self._request("POST", "/v1/egress", changes)
+
+    def set_sandbox_egress(self, sandbox_id: str, changes: dict) -> dict:
+        """Replace only named policy fields on an existing sandbox."""
+        encoded_id = urllib.parse.quote(sandbox_id, safe="")
+        return self._request("POST", f"/v1/sandboxes/{encoded_id}/egress", changes)
 
     # --- internals ------------------------------------------------
 
@@ -291,7 +406,7 @@ class Controller:
         timeout: Optional[float] = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
-        data = json.dumps(body).encode() if body is not None else None
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8", "backslashreplace") if body is not None else None
         headers = {"Content-Type": "application/json"} if body is not None else {}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -301,19 +416,19 @@ class Controller:
             headers[SANDBOX_TOKEN_HEADER] = sandbox_token
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(
+            with self._opener.open(
                 req, timeout=self.timeout if timeout is None else timeout,
-                context=self._ssl_context,
             ) as resp:
                 raw = resp.read()
                 if not raw:
                     return None
                 return json.loads(raw)
         except urllib.error.HTTPError as e:
-            raw = e.read()
+            with e:
+                raw = e.read()
             parsed: Any
             try:
                 parsed = json.loads(raw) if raw else {}
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 parsed = raw.decode(errors="replace")
             raise ControllerError(e.code, parsed, url) from e

@@ -10,6 +10,7 @@ EXPECTED_TOOLS = {
     "eval_code",
     "exec_command",
     "get_sandbox",
+    "get_snapshot",
     "kill_sandbox",
     "list_sandboxes",
     "list_snapshots",

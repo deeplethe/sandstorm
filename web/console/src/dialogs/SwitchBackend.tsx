@@ -3,7 +3,7 @@
 // never be restored on another. The node restarts onto the new engine, and
 // its fingerprint takes it to another host group, which is said before anyone
 // confirms. The node makes the same checks again and refuses for itself.
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { BackendSwitchView, ConsoleNode } from "../types";
 import { api } from "../api";
@@ -13,23 +13,30 @@ import { useEscape } from "../components/hooks";
 
 export function SwitchBackend({ node, onClose }: { node: ConsoleNode | null; onClose: () => void }) {
   const [err, setErr] = useState<ReactNode>(""), [ok, setOk] = useState(""), [busy, setBusy] = useState(false);
+  const generation = useRef(0);
   useEscape(!!node, onClose);
   const id = node?.id;
-  useEffect(() => { setErr(""); setOk(""); setBusy(false); }, [id]);
+  useEffect(() => {
+    setErr(""); setOk(""); setBusy(false);
+    return () => { generation.current++; };
+  }, [id]);
 
   const from = backendOf(node?.host);
   const to: Backend = from === "firecracker" ? "gvisor" : "firecracker";
   const blocked = node ? switchBlocker(node) : "";
   const go = async () => {
     if (!node) return;
+    const request = generation.current;
     setErr(""); setBusy(true);
     try {
       const r = await api<BackendSwitchView>(`/v1/nodes/${encodeURIComponent(node.id)}/backend`, { backend: to });
-      setOk(r.message);
       void refresh(false);
+      if (request !== generation.current) return;
+      setOk(r.message);
     } catch (e) {
+      if (request !== generation.current) return;
       setErr(<><b>It did not switch.</b><details open><summary>Details</summary><code>{String((e as Error).message || e)}</code></details></>);
-    } finally { setBusy(false); }
+    } finally { if (request === generation.current) setBusy(false); }
   };
 
   return createPortal(

@@ -186,7 +186,12 @@ impl From<Config> for ImageConfig {
             .exposed_ports
             .into_iter()
             .flatten()
-            .filter_map(|(p, _)| p.split('/').next()?.parse().ok())
+            .filter_map(|(p, _)| {
+                // The gateway connects over TCP, so keep the transport when
+                // selecting its default destination. Bare ports imply TCP.
+                let (port, protocol) = p.split_once('/').unwrap_or((p.as_str(), "tcp"));
+                (protocol == "tcp").then_some(port)?.parse().ok()
+            })
             .collect();
         ports.sort_unstable();
         Self {
