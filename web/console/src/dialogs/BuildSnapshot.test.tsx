@@ -41,6 +41,8 @@ function mockMaster() {
         return Response.json({ exit_code: 0, stdout: "/root" });
       case `POST ${sandboxPath}/branch`:
         return Response.json(snapshot);
+      case "POST /v1/sandboxes":
+        return Response.json({ id: "fork-a", node_id: "node-a", token: "one-time-fork-token" });
       case `DELETE ${sandboxPath}`:
         if (deletes++ === 0) return Response.json({ error: "cleanup unavailable" }, { status: 503 });
         return new Response(null, { status: 204 });
@@ -96,6 +98,16 @@ function rememberedBuild() {
 }
 
 describe("snapshot builder cleanup", () => {
+  it("shows the one-time token needed to use a forked sandbox", async () => {
+    mockMaster();
+    await mountBuilder();
+    await saveSnapshot();
+    await click("Fork a sandbox from it");
+    expect(terminal()).toContain("Forked fork-a");
+    expect(terminal()).toContain("one-time-fork-token");
+    expect(terminal()).toContain("x-sandstorm-sandbox-token");
+  });
+
   it("keeps a saved snapshot and retries only deletion after HTTP 503", async () => {
     const requests = mockMaster();
     const onSaved = await mountBuilder();

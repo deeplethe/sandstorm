@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import math
 import socket
 import time
 from dataclasses import dataclass
@@ -14,6 +15,11 @@ from .controller import Controller, ControllerError
 #: The master stops retrying a sandbox that has failed to start this many
 #: times (``MAX_FAILURES`` in ``master/api.rs``), so waiting longer is futile.
 _MAX_START_FAILURES = 5
+
+
+def _validate_start_timeout(value: float) -> None:
+    if not math.isfinite(value) or value < 0:
+        raise ValueError("start_timeout must be finite and non-negative")
 
 
 @dataclass
@@ -81,6 +87,8 @@ class Sandbox:
         How long to wait for the sandbox to start, in seconds.
     memory_limit_mib:
         Memory ceiling for this sandbox, overriding the template's.
+    egress:
+        Network policy override at creation; omitted uses the master default.
     controller:
         Client for the master. Defaults to ``Controller()``.
 
@@ -99,6 +107,13 @@ class Sandbox:
         timeout: int = 30,
         start_timeout: float = 60.0,
         memory_limit_mib: Optional[int] = None,
+        egress: Optional[dict] = None,
+        sandbox_id: Optional[str] = None,
+        pool: Optional[str] = None,
+        node_id: Optional[str] = None,
+        backend: Optional[str] = None,
+        port: Optional[int] = None,
+        volume: Optional[str] = None,
         controller: Optional[Controller] = None,
     ) -> None:
         if template is None and tag is None:
@@ -109,11 +124,19 @@ class Sandbox:
                 "give a template or a tag, not both or neither; "
                 "SANDSTORM_TEMPLATE and SANDSTORM_TAG set the same defaults"
             )
+        _validate_start_timeout(start_timeout)
         controller = controller or Controller()
         info = controller.create_sandbox(
             template=template,
             snapshot_tag=tag,
             memory_limit_mib=memory_limit_mib,
+            **({"egress": egress} if egress is not None else {}),
+            sandbox_id=sandbox_id,
+            pool=pool,
+            node_id=node_id,
+            backend=backend,
+            port=port,
+            volume=volume,
         )
         self._bind(controller, timeout, info)
         try:
@@ -152,6 +175,12 @@ class Sandbox:
                 f"sandstorm eval (exit {resp.get('exit_code')}): {resp['error']}"
             )
         return resp.get("result", "")
+
+    def set_egress(self, changes: dict) -> dict:
+        """Change named network policy fields; omitted fields keep their values."""
+        policy = self.controller.set_sandbox_egress(self.id, changes)
+        self.info = {**self.info, "egress": policy}
+        return policy
 
     def ping(self) -> dict:
         """Ask the master about this sandbox.
@@ -195,13 +224,27 @@ class Sandbox:
         self.controller.kill_sandbox(self.id)
         self._killed = True
 
+    def touch(self) -> None:
+        """Mark this sandbox used and ask the node to bring it back to hot."""
+        self.info = {**self.info, **self.controller.touch_sandbox(self.id)}
+
+    def set_tier(self, tier: str) -> None:
+        """Request a lifecycle tier; the node applies it asynchronously."""
+        self.info = {**self.info, **self.controller.set_sandbox_tier(self.id, tier)}
+
     # ----- context manager ------------------------------------------------
 
     def __enter__(self) -> "Sandbox":
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        self.kill()
+        try:
+            self.kill()
+        except Exception:
+            if exc[0] is None:
+                raise
+            # A cleanup failure must not replace the error from the work
+            # inside the context. With no original error, still report it.
 
     # ----- internals ------------------------------------------------------
 
@@ -229,6 +272,7 @@ class Sandbox:
         then exits has reported an address by then, so this returns, and the
         next command fails while the node restarts it.
         """
+        _validate_start_timeout(start_timeout)
         deadline = time.monotonic() + start_timeout
         pause = 0.05
         reason = "no reason recorded"

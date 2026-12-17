@@ -176,3 +176,46 @@ describe.each(pages)("$tab list requests", ({ tab, Component, endpoint, filter, 
     expect(requests.length).toBeLessThanOrEqual(2);
   });
 });
+
+it("refreshes the sandbox defaults when a network save finishes after closing", async () => {
+  let byDefault = { internet: true };
+  let listReads = 0;
+  let respondSave: ((response: Response) => void) | undefined;
+  const saves: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn((path: string, options?: RequestInit) => {
+    const url = new URL(path, "http://test");
+    if (url.pathname === "/v1/sandboxes") {
+      listReads++;
+      return Promise.resolve(Response.json([], { headers: { "x-total-count": "0" } }));
+    }
+    if (url.pathname === "/v1/egress") {
+      if (options?.method === "POST") {
+        saves.push(JSON.parse(String(options.body)));
+        return new Promise<Response>((respond) => { respondSave = respond; });
+      }
+      return Promise.resolve(Response.json(byDefault));
+    }
+    throw new Error(`Unexpected request: ${path}`);
+  }));
+  setTab("sandboxes");
+  await act(async () => { root.render(<Sandboxes />); });
+  expect(container.querySelector("#sbDefault")?.textContent).toBe("Internet: on by default");
+  expect(listReads).toBe(1);
+
+  await click("#sbDefault");
+  await act(async () => { document.querySelector<HTMLInputElement>("#netInternet")!.click(); });
+  await act(async () => {
+    document.querySelector("#netDlg form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  expect(saves).toEqual([{ internet: false, allow: [], deny: [] }]);
+  expect(respondSave).toBeDefined();
+  await act(async () => { document.querySelector<HTMLButtonElement>("#netDlg .x")!.click(); });
+  expect(document.querySelector<HTMLElement>("#netDlg")?.hidden).toBe(true);
+
+  byDefault = { internet: false };
+  await act(async () => { respondSave!(Response.json(byDefault)); });
+  expect(listReads).toBe(2);
+  expect(container.querySelector("#sbDefault")?.textContent).toBe("Internet: off by default");
+  expect(container.querySelector(".flash")?.textContent).toBe("Saved");
+  expect(document.querySelector<HTMLElement>("#netDlg")?.hidden).toBe(true);
+});

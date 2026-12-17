@@ -262,6 +262,40 @@ fn the_image_config_becomes_how_to_run_it() {
 }
 
 #[test]
+fn image_port_ignores_non_tcp_services() {
+    let c: ConfigFile = serde_json::from_value(serde_json::json!({
+        "config": {
+            "ExposedPorts": {"53/udp": {}, "54/sctp": {}, "9000/tcp": {}, "8000/tcp": {}}
+        }
+    }))
+    .unwrap();
+    assert_eq!(ImageConfig::from(c.config).port, Some(8000));
+}
+
+#[test]
+fn image_port_is_absent_without_a_tcp_service() {
+    for ports in [
+        serde_json::json!({"53/udp": {}, "54/sctp": {}}),
+        serde_json::json!({}),
+    ] {
+        let c: ConfigFile = serde_json::from_value(serde_json::json!({
+            "config": {"ExposedPorts": ports}
+        }))
+        .unwrap();
+        assert_eq!(ImageConfig::from(c.config).port, None);
+    }
+}
+
+#[test]
+fn image_port_keeps_unsuffixed_tcp_compatibility() {
+    let c: ConfigFile = serde_json::from_value(serde_json::json!({
+        "config": {"ExposedPorts": {"53/udp": {}, "8000": {}, "9000/tcp": {}}}
+    }))
+    .unwrap();
+    assert_eq!(ImageConfig::from(c.config).port, Some(8000));
+}
+
+#[test]
 fn the_challenge_is_read_as_a_registry_sends_it() {
     let h = r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/python:pull""#;
     assert_eq!(

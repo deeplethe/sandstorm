@@ -3,13 +3,19 @@ import {
   type ControllerOptions,
   type CreateOptions,
 } from "./controller.js";
-import type { ExecResult, PingResult, SandboxInfo, SnapshotInfo } from "./types.js";
+import type { EgressPolicy, ExecResult, PingResult, SandboxInfo, SnapshotInfo } from "./types.js";
 
 /**
  * The master stops retrying a sandbox that has failed to start this many
  * times (`MAX_FAILURES` in `master/api.rs`), so waiting longer is futile.
  */
 const MAX_START_FAILURES = 5;
+
+function validateStartTimeout(value: number): void {
+  if (!Number.isFinite(value) || value < 0) {
+    throw new Error("startTimeoutMs must be finite and non-negative");
+  }
+}
 
 /**
  * Higher-level wrapper around a single sandbox. Mirrors the shape of
@@ -44,6 +50,7 @@ export class Sandbox {
   // response carries it, and nothing can reach into the sandbox without it.
   private readonly token: string | undefined;
   private killed = false;
+  private killing: Promise<void> | undefined;
 
   constructor(controller: Controller, info: SandboxInfo) {
     this.controller = controller;
@@ -77,6 +84,7 @@ export class Sandbox {
     if ((createOptions.template === undefined) === (createOptions.snapshotTag === undefined)) {
       throw new Error("Sandbox.create: give a template or a snapshotTag, not both or neither");
     }
+    validateStartTimeout(startTimeoutMs ?? 60_000);
     const ctrl = new Controller({ baseUrl, token, timeoutMs, caFile, fetch: fetchImpl });
     const sb = new Sandbox(ctrl, await ctrl.createSandbox(createOptions));
     try {
@@ -102,6 +110,7 @@ export class Sandbox {
    * it, which throws here.
    */
   async waitUntilRunning(startTimeoutMs = 60_000): Promise<void> {
+    validateStartTimeout(startTimeoutMs);
     const deadline = performance.now() + startTimeoutMs;
     let pauseMs = 50;
     let reason = "no reason recorded";
@@ -173,6 +182,13 @@ export class Sandbox {
     return r.result ?? "";
   }
 
+  /** Change named network policy fields, retaining fields omitted here. */
+  async setEgress(changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    const egress = await this.controller.setSandboxEgress(this.id, changes);
+    this.info = { ...this.info, egress };
+    return egress;
+  }
+
   /** Check the sandbox answers. See {@link PingResult}. */
   async ping(): Promise<PingResult> {
     return this.controller.pingSandbox(this.id, this.token);
@@ -198,8 +214,16 @@ export class Sandbox {
   /** Terminate the sandbox. Idempotent. */
   async kill(): Promise<void> {
     if (this.killed) return;
-    await this.controller.killSandbox(this.id);
-    this.killed = true;
+    if (!this.killing) {
+      this.killing = this.controller.killSandbox(this.id).then(() => {
+        this.killed = true;
+      }).finally(() => {
+        // A failed deletion may be retried. Concurrent callers observe
+        // the same request rather than racing a second DELETE against it.
+        this.killing = undefined;
+      });
+    }
+    await this.killing;
   }
 
   /** Convenience: create + run callback + kill. */
@@ -208,10 +232,16 @@ export class Sandbox {
     fn: (sb: Sandbox) => Promise<T>,
   ): Promise<T> {
     const sb = await Sandbox.create(options);
+    let result: T;
     try {
-      return await fn(sb);
-    } finally {
-      await sb.kill();
+      result = await fn(sb);
+    } catch (error) {
+      // Preserve the callback's failure if cleanup also fails. Successful
+      // work still reports a failed cleanup to its caller below.
+      await sb.kill().catch(() => undefined);
+      throw error;
     }
+    await sb.kill();
+    return result;
   }
 }

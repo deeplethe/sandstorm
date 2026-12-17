@@ -64,6 +64,7 @@ jobs:
         run: |
           python tests/test_agent_env.py
           python tests/test_agent_stream.py
+          python tests/test_agent_eval_deadline.py
 
   sdk-python:
     # SDK unit tests that need no sandbox runtime/daemon — Sandbox and
