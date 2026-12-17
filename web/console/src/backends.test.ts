@@ -21,8 +21,8 @@ describe("the install command", () => {
   const opts = { backend: "firecracker" as const, fcKernel: "/k/vmlinux", stateDir: "/data/ss" };
   it("carries the backend and paths", () => {
     expect(installEnv(opts)).toBe(" SANDSTORM_BACKEND=firecracker SANDSTORM_FC_KERNEL=/k/vmlinux SANDSTORM_STATE_DIR=/data/ss");
-    expect(listenCommand("https://m", opts)).toContain("SANDSTORM_LISTEN=0.0.0.0:80 SANDSTORM_BACKEND=firecracker");
-    expect(listenCommand("https://m", opts).endsWith(" sh")).toBe(true);
+    expect(listenCommand("https://m", opts, "/etc/sandstorm/ca.pem")).toContain("SANDSTORM_LISTEN=0.0.0.0:80 SANDSTORM_BACKEND=firecracker");
+    expect(listenCommand("https://m", opts, "/etc/sandstorm/ca.pem").endsWith(" sh")).toBe(true);
   });
   it("leaves the kernel out for gVisor", () => {
     const g = { ...opts, backend: "gvisor" as const };
@@ -82,4 +82,15 @@ describe("placing", () => {
     expect(templateLabel(all, "web")).toBe("web · gVisor");
     expect(templateLabel(all, "unknown")).toBe("unknown");
   });
+});
+
+
+it("listening installs provide a CA even without a registration token", () => {
+  const opts = { backend: "gvisor" as const, fcKernel: "", stateDir: "" };
+  const command = listenCommand("https://master", opts, "/etc/sandstorm/ca.pem");
+  expect(command).toContain("curl -sSfL --cacert /etc/sandstorm/ca.pem https://master/install.sh");
+  expect(command).toContain("SANDSTORM_CA=/etc/sandstorm/ca.pem");
+  expect(command).not.toContain(" -k ");
+  expect(() => listenCommand("https://master", opts, "")).toThrow();
+  expect(() => listenCommand("https://master", opts, "/tmp/ca;false")).toThrow();
 });

@@ -243,3 +243,19 @@ describe("Controller", () => {
     await expect(c.listSnapshots()).rejects.toThrow(/abort/i);
   });
 });
+
+
+it("requests a filtered sandbox page with safely encoded search text", async () => {
+  const { fetch: f, calls } = mockFetch([{ status: 200, body: [{ id: "selected" }] }]);
+  const controller = new Controller({ baseUrl: "http://test", fetch: f });
+  expect(await controller.listSandboxes({ tier: "snapshot", nodeId: "node-a", query: "worker & + space", failing: false, limit: 20, offset: 0 })).toEqual([{ id: "selected" }]);
+  const url = new URL(calls[0]!.url);
+  expect(url.pathname).toBe("/v1/sandboxes");
+  expect(Object.fromEntries(url.searchParams)).toEqual({ tier: "snapshot", node: "node-a", q: "worker & + space", failing: "false", limit: "20", offset: "0" });
+});
+
+it("keeps the original unfiltered sandbox list URL", async () => {
+  const { fetch: f, calls } = mockFetch([{ status: 200, body: [] }]);
+  await new Controller({ baseUrl: "http://test", fetch: f }).listSandboxes();
+  expect(calls[0]!.url).toBe("http://test/v1/sandboxes");
+});

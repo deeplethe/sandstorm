@@ -108,7 +108,9 @@ class Fleet:
         return f"http://{self.nodes[sb['node_id']]}:{sb['gateway_port']}/"
 
     def delete(self, sb):
-        self.c.call("DELETE", f"/v1/sandboxes/{sb['id']}")
+        status, detail, _ = self.c.call("DELETE", f"/v1/sandboxes/{sb['id']}")
+        if status not in (204, 404):
+            raise RuntimeError(f"could not delete sandbox {sb['id']}: {status} {detail}")
 
     def sample(self):
         st, text, _ = self.c.call("GET", "/metrics", accept_json=False)
@@ -207,36 +209,55 @@ def make(fleet, out, template, count, workers=8, ready_secs=180):
         if sb is None:
             out.write("create_refused", template=template, status=st, error=str(err)[:200])
             return
-        t0 = time.time()
-        if not fleet.wait_ready(sb, t0 + ready_secs):
-            out.write("never_ready", id=sb["id"], template=template)
-            return
-        # The sandbox is up before its app is listening: ask again until it
-        # answers, so this measures create -> first useful response.
-        nudged = time.time()
-        while True:
-            st, secs, woke = request(fleet, sb, timeout=ready_secs)
-            if st == 200 or time.time() > t0 + ready_secs:
-                break
-            # A create the node held back too many times is parked until
-            # someone asks again, even once memory is free. Ask again.
-            if time.time() - nudged > 10:
-                _, v, _ = fleet.c.call("GET", f"/v1/sandboxes/{sb['id']}")
-                if isinstance(v, dict) and v.get("last_error"):
-                    fleet.c.call("POST", f"/v1/sandboxes/{sb['id']}/retry")
-                    fleet.c.call("POST", f"/v1/sandboxes/{sb['id']}/touch")
-                    out.write("nudged", id=sb["id"], error=v["last_error"][:120], attempts=v.get("error_attempts"))
-                nudged = time.time()
-            time.sleep(0.25)
-        out.write("first_request", id=sb["id"], node=sb["node_id"], template=template,
-                  status=st, accepted_s=round(took, 4),
-                  create_to_response_s=round(time.time() - t0 + took, 4), woke_ms=woke)
-        if st == 200:
-            with lock:
-                made.append(sb)
+        retained = False
+        try:
+            t0 = time.time()
+            if not fleet.wait_ready(sb, t0 + ready_secs):
+                out.write("never_ready", id=sb["id"], template=template)
+                return
+            # The sandbox is up before its app is listening: ask again until it
+            # answers, so this measures create -> first useful response.
+            nudged = time.time()
+            while True:
+                st, secs, woke = request(fleet, sb, timeout=ready_secs)
+                if st == 200 or time.time() > t0 + ready_secs:
+                    break
+                # A create the node held back too many times is parked until
+                # someone asks again, even once memory is free. Ask again.
+                if time.time() - nudged > 10:
+                    _, v, _ = fleet.c.call("GET", f"/v1/sandboxes/{sb['id']}")
+                    if isinstance(v, dict) and v.get("last_error"):
+                        fleet.c.call("POST", f"/v1/sandboxes/{sb['id']}/retry")
+                        fleet.c.call("POST", f"/v1/sandboxes/{sb['id']}/touch")
+                        out.write("nudged", id=sb["id"], error=v["last_error"][:120], attempts=v.get("error_attempts"))
+                    nudged = time.time()
+                time.sleep(0.25)
+            out.write("first_request", id=sb["id"], node=sb["node_id"], template=template,
+                      status=st, accepted_s=round(took, 4),
+                      create_to_response_s=round(time.time() - t0 + took, 4), woke_ms=woke)
+            if st == 200:
+                with lock:
+                    made.append(sb)
+                    retained = True
+        finally:
+            if not retained:
+                try:
+                    fleet.delete(sb)
+                except Exception as exc:
+                    out.write("cleanup_failed", id=sb["id"], error=str(exc))
 
-    with cf.ThreadPoolExecutor(workers) as ex:
-        list(ex.map(one, range(count)))
+    try:
+        with cf.ThreadPoolExecutor(workers) as ex:
+            list(ex.map(one, range(count)))
+    except BaseException:
+        # The executor has joined every worker, so the retained set is now
+        # final. No caller receives it when the batch raises.
+        for sb in made:
+            try:
+                fleet.delete(sb)
+            except Exception as exc:
+                out.write("cleanup_failed", id=sb["id"], error=str(exc))
+        raise
     return made
 
 
@@ -358,22 +379,24 @@ def cmd_fill(fleet, out, a):
     token, which the master hands out once, at create. So they go to
     --tokens -- a file of secrets, kept out of the results.
     """
-    keep = open(a.tokens, "a", buffering=1)
-    made, nxt = 0, time.time()
-    while made < a.count:
-        sb, st, err, took = fleet.create(a.template)
-        if sb is None:
-            # Every node under its floor: the master says so rather than
-            # placing. Come back shortly, as loadtest.py --through-refusals does.
-            out.write("create_refused", status=st, error=str(err)[:160])
-            time.sleep(1)
-            nxt = time.time()
-            continue
-        keep.write(json.dumps({k: sb.get(k) for k in ("id", "token", "node_id", "gateway_port")}) + "\n")
-        made += 1
-        out.write("created", id=sb["id"], n=made, accepted_s=round(took, 4))
-        nxt += 1.0 / a.rate
-        time.sleep(max(0.0, nxt - time.time()))
+    with open(a.tokens, "a", buffering=1) as keep:
+        made, nxt = 0, time.time()
+        while made < a.count:
+            sb, st, err, took = fleet.create(a.template)
+            if sb is None:
+                # Every node under its floor: the master says so rather than
+                # placing. Come back shortly, as loadtest.py --through-refusals does.
+                out.write("create_refused", status=st, error=str(err)[:160])
+                if st != 503:
+                    raise RuntimeError(f"fill cannot create a sandbox: {st} {err}")
+                time.sleep(1)
+                nxt = time.time()
+                continue
+            keep.write(json.dumps({k: sb.get(k) for k in ("id", "token", "node_id", "gateway_port")}) + "\n")
+            made += 1
+            out.write("created", id=sb["id"], n=made, accepted_s=round(took, 4))
+            nxt += 1.0 / a.rate
+            time.sleep(max(0.0, nxt - time.time()))
 
 
 def cmd_probe(fleet, out, a):
