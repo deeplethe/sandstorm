@@ -709,6 +709,20 @@ def _send_json(conn: socket.socket, obj) -> None:
     conn.sendall((json.dumps(obj) + "\n").encode())
 
 
+def _exec_command(args, timeout, env) -> subprocess.CompletedProcess:
+    """Reap the whole command on timeout, including a shell's children."""
+    with subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True, env=env,
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except BaseException:
+            _kill_process_group(proc)
+            raise
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+
+
 def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> bool:
     try:
         line = line_reader.readline()
@@ -740,9 +754,8 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
         elif action == "exec":
             args = cmd["args"]
             timeout = cmd.get("timeout", 30)
-            r = subprocess.run(
+            r = _exec_command(
                 args,
-                capture_output=True,
                 timeout=timeout,
                 env=_subprocess_env(cmd.get("env")),
             )
