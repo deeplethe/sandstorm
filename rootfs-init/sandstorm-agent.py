@@ -842,6 +842,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
             # the exit code. The main loop uses select.select on the socket
             # with a timeout so it can check reader_done periodically.
             reader_done = threading.Event()
+            stop_reader = threading.Event()
 
             # Reader thread: forward process output as JSON chunks.
             # In PTY mode, stdout and stderr are multiplexed on the master fd.
@@ -859,7 +860,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
 
                 try:
                     if use_pty:
-                        while True:
+                        while not stop_reader.is_set():
                             r, _, _ = select.select([out_fd], [], [], 0.5)
                             if not r:
                                 if proc.poll() is not None:
@@ -890,7 +891,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         # on EOF'd pipes (which select reports as readable).
                         watched = [out_fd, err_fd]
                         eof_count = 0
-                        while watched:
+                        while watched and not stop_reader.is_set():
                             readable, _, _ = select.select(watched, [], [], 0.5)
                             if not readable:
                                 if proc.poll() is not None and eof_count == len(watched):
@@ -1032,9 +1033,16 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         proc.stdin.close()
                     except Exception:
                         pass
-                # Wait for the reader thread to finish (with timeout) so the
-                # exit_code message is sent before the socket closes.
+                # A detached descendant may still hold the output pipes open.
+                stop_reader.set()
                 reader_thread.join(timeout=3)
+                if reader_thread.is_alive():
+                    # Unblock a pending send to a client that stopped reading.
+                    try:
+                        conn.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    reader_thread.join()
                 close_stream()
 
         else:

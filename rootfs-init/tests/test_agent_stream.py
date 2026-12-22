@@ -717,6 +717,37 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
         a.close()
         b.close()
 
+    def test_stop_with_detached_child_holding_output_pipes(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        child = None
+        try:
+            code = ("import os, time; pid = os.fork(); "
+                    "pid or os.setsid(); "
+                    "pid or print(os.getpid(), flush=True); time.sleep(30)")
+            request = {"action": "stream", "args": [sys.executable, "-c", code], "pty": False}
+            b.sendall((json.dumps(request) + "\n").encode())
+            started, leftover = self._read_json_line(b)
+            self.assertEqual(started["stream"], "started")
+            output = ""
+            while "\n" not in output:
+                msg, leftover = self._read_json_line(b, leftover)
+                output += msg["out"]
+            child = int(output.strip())
+            b.sendall(b'{"action":"stop"}\n')
+            msg, _ = self._read_json_line(b, leftover)
+            self.assertIn("exit_code", msg)
+            handler.join(5)
+            self.assertFalse(handler.is_alive())
+        finally:
+            if child is not None:
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            a.close()
+            b.close()
+
     def test_stop_terminates_session(self):
         """A 'stop' action should terminate the process."""
         a, b = self._make_pair()
