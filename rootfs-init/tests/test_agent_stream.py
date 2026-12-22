@@ -570,6 +570,49 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
             b.close()
             handler.join(5)
 
+    def test_failed_start_notification_reaps_process_and_closes_streams(self):
+        for use_pty in (False, True):
+            with self.subTest(pty=use_pty):
+                a, b = self._make_pair()
+                processes = []
+                fds = []
+                popen = self.module.subprocess.Popen
+                openpty = self.module.pty.openpty
+
+                def spawn(*args, **kwargs):
+                    proc = popen(*args, **kwargs)
+                    processes.append(proc)
+                    return proc
+
+                def allocate_pty():
+                    pair = openpty()
+                    fds.extend(pair)
+                    return pair
+
+                b.sendall((json.dumps({"action": "stream", "args": [sys.executable, "-c", "import time; time.sleep(60)"], "pty": use_pty}) + "\n").encode())
+                try:
+                    with patch.object(self.module.subprocess, "Popen", side_effect=spawn), \
+                         patch.object(self.module.pty, "openpty", side_effect=allocate_pty), \
+                         patch.object(self.module, "_send_json", side_effect=BrokenPipeError):
+                        self.module.handle(a, ("test",))
+                    self.assertEqual(len(processes), 1)
+                    proc = processes[0]
+                    self.assertIsNotNone(proc.poll(), "handshake failure left process running")
+                    if use_pty:
+                        for fd in fds:
+                            with self.assertRaises(OSError):
+                                os.fstat(fd)
+                    else:
+                        self.assertTrue(all(pipe.closed for pipe in (proc.stdin, proc.stdout, proc.stderr)))
+                finally:
+                    for proc in processes:
+                        if proc.poll() is None:
+                            self.module._kill_process_group(proc, grace=0.05)
+                        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                pipe.close()
+                    b.close()
+
     def test_coalesced_request_and_input_delivered(self):
         """Request + first input in one send: input must reach the process.
 
@@ -673,6 +716,37 @@ class TestHandleStreamCoalescedFrame(unittest.TestCase):
         self.assertTrue(saw_done, "Did not see 'done' in stdout — stderr flood may have deadlocked the reader")
         a.close()
         b.close()
+
+    def test_stop_with_detached_child_holding_output_pipes(self):
+        a, b = self._make_pair()
+        handler = self._start_handle(a)
+        child = None
+        try:
+            code = ("import os, time; pid = os.fork(); "
+                    "pid or os.setsid(); "
+                    "pid or print(os.getpid(), flush=True); time.sleep(30)")
+            request = {"action": "stream", "args": [sys.executable, "-c", code], "pty": False}
+            b.sendall((json.dumps(request) + "\n").encode())
+            started, leftover = self._read_json_line(b)
+            self.assertEqual(started["stream"], "started")
+            output = ""
+            while "\n" not in output:
+                msg, leftover = self._read_json_line(b, leftover)
+                output += msg["out"]
+            child = int(output.strip())
+            b.sendall(b'{"action":"stop"}\n')
+            msg, _ = self._read_json_line(b, leftover)
+            self.assertIn("exit_code", msg)
+            handler.join(5)
+            self.assertFalse(handler.is_alive())
+        finally:
+            if child is not None:
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            a.close()
+            b.close()
 
     def test_stop_terminates_session(self):
         """A 'stop' action should terminate the process."""

@@ -829,12 +829,33 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                 err_fd = proc.stderr.fileno()
                 in_fd = proc.stdin.fileno()
 
-            _send_json(conn, {"stream": "started", "pid": proc.pid, "pty": use_pty})
+            def close_stream():
+                if use_pty:
+                    try:
+                        os.close(out_fd)
+                    except OSError:
+                        pass
+                else:
+                    for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                        try:
+                            pipe.close()
+                        except (OSError, ValueError):
+                            pass
+
+            try:
+                _send_json(conn, {"stream": "started", "pid": proc.pid, "pty": use_pty})
+            except BaseException:
+                # No reader/relay loop exists yet to own this process. A
+                # disconnect during the handshake must not orphan it.
+                _kill_process_group(proc)
+                close_stream()
+                raise
 
             # Event to signal that the reader thread has finished and sent
             # the exit code. The main loop uses select.select on the socket
             # with a timeout so it can check reader_done periodically.
             reader_done = threading.Event()
+            stop_reader = threading.Event()
 
             # Reader thread: forward process output as JSON chunks.
             # In PTY mode, stdout and stderr are multiplexed on the master fd.
@@ -852,7 +873,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
 
                 try:
                     if use_pty:
-                        while True:
+                        while not stop_reader.is_set():
                             r, _, _ = select.select([out_fd], [], [], 0.5)
                             if not r:
                                 if proc.poll() is not None:
@@ -883,7 +904,7 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         # on EOF'd pipes (which select reports as readable).
                         watched = [out_fd, err_fd]
                         eof_count = 0
-                        while watched:
+                        while watched and not stop_reader.is_set():
                             readable, _, _ = select.select(watched, [], [], 0.5)
                             if not readable:
                                 if proc.poll() is not None and eof_count == len(watched):
@@ -1025,15 +1046,17 @@ def _handle_request(conn: socket.socket, line_reader: BufferedLineReader) -> boo
                         proc.stdin.close()
                     except Exception:
                         pass
-                # Wait for the reader thread to finish (with timeout) so the
-                # exit_code message is sent before the socket closes.
+                # A detached descendant may still hold the output pipes open.
+                stop_reader.set()
                 reader_thread.join(timeout=3)
-                # Close the PTY master fd to prevent fd leaks.
-                if use_pty:
+                if reader_thread.is_alive():
+                    # Unblock a pending send to a client that stopped reading.
                     try:
-                        os.close(out_fd)
+                        conn.shutdown(socket.SHUT_WR)
                     except OSError:
                         pass
+                    reader_thread.join()
+                close_stream()
 
         else:
             _send_json(conn, {"error": f"unknown action: {action}", "exit_code": 1})
