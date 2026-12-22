@@ -122,7 +122,7 @@ describe("snapshot builder cleanup", () => {
         if (path === sandboxPath) return Response.json({ id: buildId });
         if (path === `${sandboxPath}/exec`) {
           const { args } = JSON.parse(init!.body as string);
-          if (args[2] === "pwd") return Response.json({ exit_code: 0, stdout: "/root" });
+          if (args[2] === "pwd") return Response.json({ exit_code: 0, stdout: directory });
           const result = spawnSync(args[0], args.slice(1), { cwd: directory, encoding: "utf8" });
           return Response.json({ exit_code: result.status, stdout: result.stdout, stderr: result.stderr });
         }
