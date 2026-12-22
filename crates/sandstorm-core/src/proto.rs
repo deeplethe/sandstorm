@@ -198,7 +198,7 @@ pub struct ImageConfig {
     pub args: Vec<String>,
     pub env: Vec<String>,
     pub cwd: Option<String>,
-    /// The lowest port it exposes.
+    /// The lowest TCP port it exposes.
     pub port: Option<u16>,
 }
 

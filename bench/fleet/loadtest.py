@@ -115,7 +115,7 @@ class Client:
             raw = e.read()
             try:
                 return e.code, json.loads(raw) if raw else {}, took
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError):
                 return e.code, raw.decode("utf-8", "replace"), took
         except Exception as e:  # connection refused, TLS, timeout
             return 0, {"error": f"{type(e).__name__}: {e}"}, time.perf_counter() - started
@@ -283,9 +283,14 @@ def settle(c: Client, made: list[dict], secs: float) -> dict:
     }
 
 
-def fleet_snapshot(c: Client) -> dict:
+def fleet_snapshot(c: Client, *, required: bool = False) -> dict:
     st, nodes, _ = c.call("GET", "/v1/nodes")
     st2, boxes, _ = c.call("GET", "/v1/sandboxes")
+    if required:
+        if st != 200 or not isinstance(nodes, list):
+            raise RuntimeError(f"cannot read node inventory ({st}): {_msg(nodes)}")
+        if st2 != 200 or not isinstance(boxes, list):
+            raise RuntimeError(f"cannot read sandbox inventory ({st2}): {_msg(boxes)}")
     return {
         "nodes": nodes if st == 200 else [],
         "sandboxes": boxes if st2 == 200 else [],
@@ -320,7 +325,9 @@ def run(args) -> dict:
                 )
             sys.exit(f"cannot reach {args.master}: {why}{hint}")
         sys.exit(f"master not answering at {args.master} (/healthz -> {st})")
-    snap = fleet_snapshot(c)
+    # The existing-work safeguard needs a successful inventory, not the
+    # empty fallback used for best-effort samples during a run.
+    snap = fleet_snapshot(c, required=True)
     nodes = snap["nodes"]
     up = [n for n in nodes if n.get("connected")]
     if not up:
@@ -411,7 +418,8 @@ def run(args) -> dict:
             if stop.is_set():
                 break
             gate.release()
-            time.sleep(interval)
+            if stop.wait(interval):
+                break
         # Unblock anyone still waiting so the pool can drain.
         for _ in range(args.concurrency):
             gate.release()
@@ -583,6 +591,20 @@ def control_plane_delta(before: dict, mid: dict, after: dict) -> dict:
         return {}
     def counter(snap, name, **labels):
         return pick(snap.get(name, []), **labels)
+    def window_buckets(name):
+        # Bucket values are cumulative counters, so subtract the baseline
+        # before interpolating. Subtracting already computed quantiles is
+        # invalid; leaving buckets untouched measures earlier runs too.
+        if not before:
+            return []
+        previous = {tuple(sorted(labels.items())): value for labels, value in before.get(name, [])}
+        delta = []
+        for labels, value in after.get(name, []):
+            old = previous.get(tuple(sorted(labels.items())), 0)
+            if value < old:
+                return []  # The master restarted; the window is incomplete.
+            delta.append((labels, value - old))
+        return delta
     return {
         "creates_placed": counter(mid, "sandstorm_sandbox_creates_total", outcome="placed")
         - counter(before, "sandstorm_sandbox_creates_total", outcome="placed"),
@@ -590,16 +612,14 @@ def control_plane_delta(before: dict, mid: dict, after: dict) -> dict:
         - counter(before, "sandstorm_sandbox_creates_total", outcome="refused"),
         "demotions": sum(v for _, v in mid.get("sandstorm_demotions_total", []))
         - sum(v for _, v in before.get("sandstorm_demotions_total", [])),
-        # Quantiles are over the process's whole life, not the window --
-        # a counter difference is meaningful, a histogram's is not.
         "store_lock_wait_p50": histogram_quantile(
-            after.get("sandstorm_store_lock_wait_seconds_bucket", []), 0.50),
+            window_buckets("sandstorm_store_lock_wait_seconds_bucket"), 0.50),
         "store_lock_wait_p99": histogram_quantile(
-            after.get("sandstorm_store_lock_wait_seconds_bucket", []), 0.99),
+            window_buckets("sandstorm_store_lock_wait_seconds_bucket"), 0.99),
         "store_lock_held_p99": histogram_quantile(
-            after.get("sandstorm_store_lock_held_seconds_bucket", []), 0.99),
+            window_buckets("sandstorm_store_lock_held_seconds_bucket"), 0.99),
         "create_route_p99": histogram_quantile(
-            [(l, v) for l, v in after.get("sandstorm_http_request_duration_seconds_bucket", [])
+            [(l, v) for l, v in window_buckets("sandstorm_http_request_duration_seconds_bucket")
              if l.get("route") == "/v1/sandboxes" and l.get("method") == "POST"], 0.99),
     }
 

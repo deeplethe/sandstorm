@@ -328,3 +328,10 @@ def test_wait_for_text_keeps_polling_until_the_log_is_created(wait_on_log):
     assert result['found'] is True
     assert result['last_excerpt'] == 'READY\n'
     assert master.calls() == ['POST /v1/sandboxes/sb-0/exec'] * 2
+
+
+@pytest.mark.parametrize('budget', [float('nan'), float('inf'), float('-inf'), -1])
+def test_invalid_start_budget_does_not_create_sandboxes(master, budget):
+    with pytest.raises(ValueError, match='finite and non-negative'):
+        server.spawn_sandboxes(template='python', start_timeout_secs=budget)
+    assert master.requests == []

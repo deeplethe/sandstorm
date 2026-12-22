@@ -1,28 +1,36 @@
 // ---- a template from an image ---------------------------------------------------
 // Answered at once: the pull goes on in the table behind this dialog.
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { createPortal } from "react-dom";
 import { api } from "../api";
 import { useEscape } from "../components/hooks";
+import { commandArgs } from "../command";
 
 export function FromImage({ open, onClose, onStarted }: { open: boolean; onClose: () => void; onStarted: () => void }) {
   const [name, setName] = useState(""), [image, setImage] = useState("");
   const [memory, setMemory] = useState("512"), [port, setPort] = useState(""), [args, setArgs] = useState("");
   const [err, setErr] = useState(""), [busy, setBusy] = useState(false);
+  const generation = useRef(0);
   useEscape(open, onClose);
-  useEffect(() => { if (open) { setErr(""); setBusy(false); } }, [open]);
+  useEffect(() => {
+    if (open) { setErr(""); setBusy(false); }
+    return () => { generation.current++; };
+  }, [open]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    const request = generation.current;
     setErr(""); setBusy(true);
     const body: { name: string; image: string; memory_max_mib: number; port?: number; args?: string[] } = { name: name.trim(), image: image.trim(), memory_max_mib: Number(memory) || 512 };
     if (port) body.port = Number(port);
-    if (args.trim()) body.args = args.trim().split(/\s+/);
     try {
+      if (args.trim()) body.args = commandArgs(args);
       await api("/v1/templates/from-image", body);
+      onStarted();
+      if (request !== generation.current) return;
       setName(""); setImage(""); setPort(""); setArgs("");
-      onStarted(); onClose();
-    } catch (x) { setErr(String((x as Error).message || x)); setBusy(false); }
+      onClose();
+    } catch (x) { if (request === generation.current) { setErr(String((x as Error).message || x)); setBusy(false); } }
   };
 
   return createPortal(
@@ -36,6 +44,7 @@ export function FromImage({ open, onClose, onStarted }: { open: boolean; onClose
         <label htmlFor="tplMemory">Memory limit, MiB</label><input id="tplMemory" type="number" min="16" value={memory} onChange={(e) => setMemory(e.target.value)} />
         <label htmlFor="tplPort">Port it serves on</label><input id="tplPort" type="number" min="1" max="65535" placeholder="the one the image exposes" value={port} onChange={(e) => setPort(e.target.value)} />
         <label htmlFor="tplArgs">Command</label><input id="tplArgs" placeholder="the image's" value={args} onChange={(e) => setArgs(e.target.value)} />
+        <div className="note">Use quotes or backslashes for arguments containing spaces. Shell expansion is not performed.</div>
         <div className="note">On Firecracker nodes the image needs bash and python3.</div>
         <button type="submit" className="go" disabled={busy}>Pull it</button>
         <div className="err">{err}</div>

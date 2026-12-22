@@ -269,6 +269,10 @@ export function BuildSnapshot({ open, onClose, onLive, onSaved }: Props) {
       const r = await api<CreatedSandbox | CreatedSandbox[]>("/v1/sandboxes", { snapshot_tag: b.saved.tag });
       const v = Array.isArray(r) ? r[0] : r;
       termLine("ok", `Forked ${v.id} from ${b.saved.tag} on ${v.node_id}. It is in the Sandboxes tab.`);
+      if (v.token) {
+        termLine("dim", "Save its token now; it is returned only at creation. Send it as x-sandstorm-sandbox-token when using this sandbox.");
+        termLine("secret", v.token);
+      }
     } catch (e) { termLine("bad", errorText(e)); }
     finally { bdBusy(false); }
   };

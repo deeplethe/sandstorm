@@ -7,6 +7,13 @@
 /** Where a sandbox is in the idle lifecycle, warmest first. */
 export type Tier = "hot" | "frozen" | "snapshot" | "detached";
 
+/** Stored network policy. Empty lists may be omitted by the master. */
+export interface EgressPolicy {
+  internet: boolean;
+  allow?: string[];
+  deny?: string[];
+}
+
 export interface SnapshotInfo {
   tag: string;
   node_id: string;
@@ -26,6 +33,42 @@ export interface SnapshotInfo {
 export interface SnapshotDetail extends SnapshotInfo {
   /** How many sandboxes are still forked from this tag. */
   children: number;
+}
+
+/** A node as currently observed by the master; creation rechecks admission. */
+export interface NodeInfo {
+  id: string;
+  pool: string;
+  fingerprint: string;
+  max_sandboxes: number;
+  connected: boolean;
+  last_seen_at: number;
+  free_mib: number;
+  psi_some_avg10: number;
+  /** Present when the node would currently refuse a new sandbox. */
+  not_admitting?: string;
+}
+
+/** Public image import overrides; omitted fields retain server/image defaults. */
+export interface ImageTemplateOptions {
+  name: string;
+  image: string;
+  memoryMaxMib?: number;
+  args?: string[];
+  env?: string[];
+  port?: number;
+}
+
+export interface TemplatePull {
+  name: string;
+  image: string;
+  /** Whether the master's template is ready for sandbox creation. */
+  ready: boolean;
+  nodes: Array<{
+    node_id: string;
+    state: "pulling" | "ready" | "failed";
+    error?: string;
+  }>;
 }
 
 export interface SandboxInfo {
@@ -53,6 +96,7 @@ export interface SandboxInfo {
   snapshot_tag?: string;
   /** The override in force. Absent when the template's applies. */
   memory_limit_mib?: number;
+  egress?: EgressPolicy;
   /** Why it is not up, when it is not. */
   last_error?: string;
   error_attempts?: number;
@@ -74,6 +118,7 @@ export interface SpawnOptions {
   port?: number;
   volume?: string;
   memory_limit_mib?: number;
+  egress?: Partial<EgressPolicy>;
   /** Accepted and ignored: every sandbox has its own namespace. */
   per_child_netns?: boolean;
 }

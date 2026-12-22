@@ -29,11 +29,12 @@ const bearer = (): Record<string, string> => (auth.token ? { authorization: "Bea
 
 // A GET, or with a body a POST of it as JSON.
 export async function api<T>(path: string, body?: unknown, { showGateOnUnauthorized = true, signal }: { showGateOnUnauthorized?: boolean; signal?: AbortSignal } = {}): Promise<T> {
+  const generation = authGeneration;
   const headers = bearer();
   const opts: RequestInit = body === undefined ? { headers } : { method: "POST", headers: { ...headers, "content-type": "application/json" }, body: JSON.stringify(body) };
   const r = await fetch(path, { ...opts, signal });
   if (r.status === 401) {
-    if (showGateOnUnauthorized) auth.refused();
+    if (showGateOnUnauthorized && generation === authGeneration) auth.refused();
     throw new ApiError("401", 401);
   }
   if (!r.ok) {

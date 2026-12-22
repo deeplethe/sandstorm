@@ -1,5 +1,9 @@
 import type {
+  NodeInfo,
+  ImageTemplateOptions,
+  TemplatePull,
   BranchOptions,
+  EgressPolicy,
   EvalResult,
   ExecOptions,
   ExecResult,
@@ -104,6 +108,8 @@ export interface CreateOptions {
   volume?: string;
   /** Memory ceiling, overriding the template's. */
   memoryLimitMib?: number;
+  /** Override the default policy at creation. */
+  egress?: Partial<EgressPolicy>;
 }
 
 function createBody(options: CreateOptions): SpawnOptions {
@@ -119,7 +125,19 @@ function createBody(options: CreateOptions): SpawnOptions {
   if (options.memoryLimitMib !== undefined) {
     body.memory_limit_mib = options.memoryLimitMib;
   }
+  if (options.egress !== undefined) body.egress = options.egress;
   return body;
+}
+
+/** Filters and pagination applied by the master before sending the list. */
+export interface SandboxListOptions {
+  tier?: Tier;
+  nodeId?: string;
+  /** Match part of a sandbox id or template name. */
+  query?: string;
+  failing?: boolean;
+  limit?: number;
+  offset?: number;
 }
 
 /**
@@ -177,7 +195,7 @@ export class Controller {
     this.caFile = opts.caFile ?? (envCa || undefined);
     this.fetchImpl =
       opts.fetch ??
-      (this.caFile && base.startsWith("https://")
+      (this.caFile && base.toLowerCase().startsWith("https://")
         ? fetchWithCa(this.caFile)
         : globalThis.fetch);
     if (typeof this.fetchImpl !== "function") {
@@ -187,11 +205,32 @@ export class Controller {
     }
   }
 
+  /** Discover nodes and current admission refusals before selecting placement. */
+  async listNodes(): Promise<NodeInfo[]> {
+    return this.request<NodeInfo[]>("GET", "/v1/nodes");
+  }
+
   // --- templates ----------------------------------------------------
 
   /** The names of the registered templates. */
   async listTemplates(): Promise<string[]> {
     return this.request<string[]>("GET", "/v1/templates");
+  }
+
+  /** Start importing a public image on the nodes; inspect progress separately. */
+  async pullTemplate(options: ImageTemplateOptions): Promise<{ name: string; image: string }> {
+    const body: Record<string, unknown> = { name: options.name, image: options.image };
+    for (const [key, value] of Object.entries({
+      memory_max_mib: options.memoryMaxMib, args: options.args, env: options.env, port: options.port,
+    })) {
+      if (value !== undefined) body[key] = value;
+    }
+    return this.request("POST", "/v1/templates/from-image", body);
+  }
+
+  /** Read readiness and per-node failures for imported image templates. */
+  async listTemplatePulls(): Promise<TemplatePull[]> {
+    return this.request<TemplatePull[]>("GET", "/v1/templates/pulls");
   }
 
   // --- snapshots ----------------------------------------------------
@@ -241,8 +280,16 @@ export class Controller {
     return this.request<SandboxInfo[]>("POST", "/v1/sandboxes", body);
   }
 
-  async listSandboxes(): Promise<SandboxInfo[]> {
-    return this.request<SandboxInfo[]>("GET", "/v1/sandboxes");
+  async listSandboxes(options: SandboxListOptions = {}): Promise<SandboxInfo[]> {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries({
+      tier: options.tier, node: options.nodeId, q: options.query,
+      failing: options.failing, limit: options.limit, offset: options.offset,
+    })) {
+      if (value !== undefined) params.set(key, String(value));
+    }
+    const query = params.toString();
+    return this.request<SandboxInfo[]>("GET", "/v1/sandboxes" + (query ? `?${query}` : ""));
   }
 
   /** Read a sandbox, optionally shortening the controller's request timeout. */
@@ -366,6 +413,21 @@ export class Controller {
     );
   }
 
+  /** The network policy inherited by new sandboxes without an override. */
+  async getDefaultEgress(): Promise<EgressPolicy> {
+    return this.request<EgressPolicy>("GET", "/v1/egress");
+  }
+
+  /** Change only the named defaults; existing sandboxes keep their policy. */
+  async setDefaultEgress(changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    return this.request<EgressPolicy>("POST", "/v1/egress", changes);
+  }
+
+  /** Change only named fields of an existing sandbox's network policy. */
+  async setSandboxEgress(sandboxId: string, changes: Partial<EgressPolicy>): Promise<EgressPolicy> {
+    return this.request<EgressPolicy>("POST", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/egress`, changes);
+  }
+
   // --- internals ----------------------------------------------------
 
   /**
@@ -391,14 +453,32 @@ export class Controller {
     // A header, not the path or query: this is a secret, and a query string
     // ends up in logs and in Referer.
     if (sandboxToken) headers[SANDBOX_TOKEN_HEADER] = sandboxToken;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+      throw new Error("Controller: request timeout must be finite and non-negative");
+    }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const deadline = performance.now() + timeoutMs;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const armTimeout = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        controller.abort();
+      } else {
+        // Node clamps larger delays to 1 ms. Re-arm against the monotonic
+        // deadline so long command budgets survive that timer limit.
+        timer = setTimeout(armTimeout, Math.min(remaining, 2 ** 31 - 1));
+      }
+    };
+    timer = setTimeout(armTimeout, Math.min(timeoutMs, 2 ** 31 - 1));
     try {
       const resp = await this.fetchImpl(url, {
         method,
         headers,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
+        // The sandbox header is a custom credential: fetch does not strip
+        // it on cross-origin redirects as it does Authorization.
+        redirect: "manual",
       });
       if (!resp.ok) {
         let parsed: unknown;

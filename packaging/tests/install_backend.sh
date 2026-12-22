@@ -16,6 +16,7 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$HERE/../install.sh"
 REAL_CP="$(command -v cp)"
+REAL_CHMOD="$(command -v chmod)"
 PIN="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 fails=0
 
@@ -51,6 +52,19 @@ if [ "\$1" = dgst ]; then cat >/dev/null; echo "SHA2-256(stdin)= $PIN"; else cat
 EOF
   printf '#!/bin/sh\nexit 0\n' > "$T/stub/systemctl"
   printf '#!/bin/sh\necho 0\n' > "$T/stub/id"
+  cat > "$T/stub/chmod" <<EOF
+#!/bin/sh
+for path in "\$@"; do
+  case "\$path" in
+    */token.conf)
+      if [ -s "\$path" ] && [ "\$(stat -c %a "\$path")" != 600 ]; then
+        touch "$T/token-readable-before-chmod"
+      fi
+      ;;
+  esac
+done
+exec "$REAL_CHMOD" "\$@"
+EOF
   cat > "$T/stub/cp" <<EOF
 #!/bin/sh
 # A reflink this filesystem may not do: refused, or done as a plain copy.
@@ -71,7 +85,7 @@ run() {
   # env -i so nothing from the caller's environment (a real runsc on the
   # PATH, a SANDSTORM_* left set) decides the case.
   set +e
-  env -i PATH="$T/stub:/usr/bin:/bin" HOME="$T" \
+  env -i PATH="$T/stub:/usr/bin:/bin" HOME="$T" TMPDIR="$T" \
     SANDSTORM_MASTER_URL=https://master.test \
     SANDSTORM_NODE_TOKEN="$PIN.secret" \
     SANDSTORM_BIN="$T/root/sandstormd" \
@@ -101,9 +115,11 @@ check "  and says what is missing" said "gvisor needs runsc"
 setup
 run SANDSTORM_BACKEND=gvisor SANDSTORM_RUNSC="$T/runsc"
 check "gvisor with runsc installs" [ "$code" = 0 ]
+check "  writes the token only into a private file" test ! -e "$T/token-readable-before-chmod"
+check "  keeps the token file private" test "$(stat -c %a "$T/root/sandstorm-node.service.d/token.conf")" = 600
 check "  the node's own preflight ran for runsc" grep -q -- "--backend runsc --runsc $T/runsc" "$T/preflight.args"
 check "  the backend file says runsc" backend_is runsc
-check "  the unit reads the backend file" unit_has "--backend-file $T/state/backend"
+check "  the unit reads the backend file" unit_has "--backend-file \"$T/state/backend\""
 check "  and does not fix --backend itself" sh -c "! grep -q -- '--backend ' '$T/root/sandstorm-node.service'"
 
 setup
@@ -145,7 +161,7 @@ run SANDSTORM_BACKEND=firecracker SANDSTORM_KVM_DEVICE=/dev/null SANDSTORM_FC_KE
 check "firecracker with everything installs" [ "$code" = 0 ]
 check "  the preflight ran for firecracker" grep -q -- "--backend firecracker --firecracker $T/firecracker --fc-kernel $T/vmlinux --work-dir $T/state" "$T/preflight.args"
 check "  the backend file says firecracker" backend_is firecracker
-check "  the unit names the binary and kernel" unit_has "--fc-kernel $T/vmlinux"
+check "  the unit names the binary and kernel" unit_has "--fc-kernel \"$T/vmlinux\""
 check "  the unit's comments are not run as commands" sh -c "! grep -q 'not found' '$T/out'"
 check "  and reach the unit whole" grep -qF 'for `--listen` on a port' "$T/root/sandstorm-node.service"
 check "  no reflink probe is left behind" sh -c "! ls -a '$T/state' | grep -q reflink-probe"

@@ -1,12 +1,9 @@
 """Do not attribute another warmup request's result to the current caller."""
 import importlib.util
-import io
 import itertools
 import json
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
-import tempfile
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("agent_bridge_replies", Path(__file__).parents[1] / "sandstorm-agent.py")
@@ -16,11 +13,12 @@ spec.loader.exec_module(agent)
 
 class BridgeReplies(unittest.TestCase):
     def reply(self, response):
-        with tempfile.TemporaryFile() as stdin:
-            proc = SimpleNamespace(stdin=stdin, stdout=io.BytesIO(json.dumps(response).encode() + b"\n"))
-            with patch.object(agent, "_warmup_ready", True), patch.object(agent, "_warmup_proc", proc), \
-                 patch.object(agent, "_req_id_counter", itertools.count(1)):
-                return agent._bridge_eval("1 + 1")
+        line = json.dumps(response).encode() + b"\n"
+        with patch.object(agent, "_warmup_ready", True), \
+             patch.object(agent, "_warmup_proc", object()), \
+             patch.object(agent, "_warmup_exchange", return_value=line), \
+             patch.object(agent, "_req_id_counter", itertools.count(1)):
+            return agent._bridge_eval("1 + 1")
 
     def test_mismatched_request_id_is_not_returned_as_success(self):
         result = self.reply({"id": "previous", "result": "wrong caller's output"})
