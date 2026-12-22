@@ -557,8 +557,9 @@ cmd_seed() {
   MASTER_HOST="$MASTER"; MASTER_PORT="$PORT"; MASTER_BIND="${BIND_ADDR:-127.0.0.1}"
 
   say "installing template '$NAME' on each node"
+  local seed_failed=0
   for h in $(printf '%s\n' ${NODES//,/ } | sort -u); do
-    sshq "$h" "sudo bash -s" <<EOF || { warn "\$h: could not write the rootfs"; continue; }
+    sshq "$h" "sudo bash -s" <<EOF || { warn "$h: could not write the rootfs"; seed_failed=1; continue; }
 set -eu
 TPL=/var/lib/sandstorm/templates/$NAME/rootfs
 mkdir -p "\$TPL"/{proc,dev,sys,tmp,etc,var,root,app,usr,lib,lib64,bin,sbin}
@@ -571,6 +572,7 @@ APP
 EOF
     ok "$h"
   done
+  [ "$seed_failed" = 0 ] || die "one or more nodes could not install the rootfs; the template was not registered. Fix those nodes and re-run seed"
 
   say "registering it on the master"
   local body

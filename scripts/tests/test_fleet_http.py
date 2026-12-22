@@ -24,7 +24,7 @@ host, command = sys.argv[-2:]
 if (host, command) == ("test-node", "sudo bash -s"):
     # Accept the rootfs install script without executing it.
     sys.stdin.read()
-    sys.exit(0)
+    sys.exit(int(os.environ.get("FLEET_TEST_SEED_EXIT", "0")))
 if host != "test-master":
     sys.exit(f"unexpected SSH target: {host}")
 
@@ -48,7 +48,7 @@ sys.exit(subprocess.run(["curl", "--disable", *args, url]).returncode)
 
 
 class FleetHttpTest(unittest.TestCase):
-    def run_fleet(self, command, responses):
+    def run_fleet(self, command, responses, *, seed_exit=0):
         observed = []
 
         class Master(http.server.BaseHTTPRequestHandler):
@@ -103,6 +103,7 @@ class FleetHttpTest(unittest.TestCase):
                         "NO_PROXY": "127.0.0.1",
                         "SANDSTORM_FLEET_STATE": tmp,
                         "FLEET_TEST_PORT": str(master.server_port),
+                        "FLEET_TEST_SEED_EXIT": str(seed_exit),
                     },
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -130,6 +131,12 @@ class FleetHttpTest(unittest.TestCase):
         result = self.run_fleet("seed", {("POST", "/v1/templates"): (201, None)})
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("template 'py' registered", result.stdout)
+
+    def test_seed_does_not_register_after_rootfs_installation_fails(self):
+        result = self.run_fleet("seed", {}, seed_exit=1)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("test-node: could not write the rootfs", result.stdout)
+        self.assertIn("template was not registered", result.stdout)
 
     def test_verify_reports_probe_cleanup_failure(self):
         result = self.run_verify(500, {"error": "probe deletion unavailable"})
