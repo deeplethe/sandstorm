@@ -599,6 +599,10 @@ def _bridge_eval(code: str, timeout: Optional[float] = 30) -> dict:
             "raw": resp_line.decode(errors="replace"),
             "exit_code": 1,
         }
+    if not isinstance(resp, dict):
+        return {"error": "warmup reply must be an object", "exit_code": 1}
+    if resp.get("id") != req_id:
+        return {"error": "warmup reply id does not match the request", "exit_code": 1}
     if "error" in resp:
         return {
             "error": resp["error"],
