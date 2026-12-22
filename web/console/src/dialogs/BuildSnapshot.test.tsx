@@ -4,6 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../api";
 import { BuildSnapshot } from "./BuildSnapshot";
+import { mkdtempSync, existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 
 const buildId = "build-a";
 const sandboxPath = "/v1/sandboxes/" + buildId;
@@ -106,6 +110,44 @@ describe("snapshot builder cleanup", () => {
     expect(terminal()).toContain("Forked fork-a");
     expect(terminal()).toContain("one-time-fork-token");
     expect(terminal()).toContain("x-sandstorm-sandbox-token");
+  });
+
+  it("does not run a command from / after its remembered directory disappears", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "sandstorm-cwd-"));
+    const marker = join(directory, "command-ran");
+    try {
+      window.sessionStorage.setItem("sandstorm-build", JSON.stringify({ id: buildId, token: "test-build-token", cwd: join(directory, "gone") }));
+      vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+        if (path === "/v1/templates") return Response.json([]);
+        if (path === sandboxPath) return Response.json({ id: buildId });
+        if (path === `${sandboxPath}/exec`) {
+          const { args } = JSON.parse(init!.body as string);
+          if (args[2] === "pwd") return Response.json({ exit_code: 0, stdout: directory });
+          const result = spawnSync(args[0], args.slice(1), { cwd: directory, encoding: "utf8" });
+          return Response.json({ exit_code: result.status, stdout: result.stdout, stderr: result.stderr });
+        }
+        throw new Error(`Unexpected request ${path}`);
+      }));
+      await mountBuilder();
+      const input = document.querySelector<HTMLTextAreaElement>('[aria-label="Command"]')!;
+      input.value = `printf ran > '${marker}'`;
+      await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      expect(existsSync(marker)).toBe(false);
+      expect(terminal()).toContain("exit 1");
+      expect(terminal()).toContain("Working directory cleared");
+      const run = async (command: string) => {
+        input.value = command;
+        await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      };
+      await run(`printf ran > '${marker}'`);
+      expect(existsSync(marker)).toBe(true);
+      const savedCwd = () => JSON.parse(window.sessionStorage.getItem("sandstorm-build")!).cwd;
+      expect(savedCwd()).toBe(directory);
+      await run("exit 1");
+      expect(savedCwd()).toBe(directory);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it("keeps a saved snapshot and retries only deletion after HTTP 503", async () => {
