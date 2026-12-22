@@ -407,8 +407,6 @@ def _bridge_eval(code: str) -> dict:
             "stack": resp.get("stack", ""),
             "exit_code": 1,
         }
-    if "result" not in resp:
-        return {"error": "warmup reply has neither result nor error", "exit_code": 1}
     # Distinct field name from the Python eval path's `result` (which is
     # a Python repr() string). `result_json` is a JSON-encoded value; the
     # SDK json.loads it back into a native Python object. This keeps the

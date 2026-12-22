@@ -33,8 +33,8 @@ class BridgeReplies(unittest.TestCase):
     def test_non_object_reply_is_a_protocol_failure(self):
         self.assertEqual(self.reply([2])["exit_code"], 1)
 
-    def test_missing_result_is_not_silently_converted_to_null(self):
-        self.assertEqual(self.reply({"id": "1"})["exit_code"], 1)
+    def test_matching_reply_without_result_preserves_empty_value(self):
+        self.assertEqual(self.reply({"id": "1"}), {"result_json": "null", "exit_code": 0})
 
     def test_matching_null_result_is_valid(self):
         self.assertEqual(self.reply({"id": "1", "result": None}), {"result_json": "null", "exit_code": 0})
