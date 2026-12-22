@@ -134,6 +134,17 @@ describe("snapshot builder cleanup", () => {
       await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
       expect(existsSync(marker)).toBe(false);
       expect(terminal()).toContain("exit 1");
+      expect(terminal()).toContain("Working directory cleared");
+      const run = async (command: string) => {
+        input.value = command;
+        await act(async () => { input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+      };
+      await run(`printf ran > '${marker}'`);
+      expect(existsSync(marker)).toBe(true);
+      const savedCwd = () => JSON.parse(window.sessionStorage.getItem("sandstorm-build")!).cwd;
+      expect(savedCwd()).toBe(directory);
+      await run("exit 1");
+      expect(savedCwd()).toBe(directory);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

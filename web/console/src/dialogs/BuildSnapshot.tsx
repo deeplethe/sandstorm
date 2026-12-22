@@ -92,10 +92,15 @@ export function BuildSnapshot({ open, onClose, onLive, onSaved }: Props) {
     return j as ExecView;
   }
   async function runLine(cmd: string): Promise<ExecView> {
-    const script = (b.cwd ? `cd ${shq(b.cwd)} || exit 1\n` : "") + `${cmd}\n__rc=$?\nprintf '\\036%s' "$(pwd)"\nexit $__rc`;
+    const script = (b.cwd ? `cd ${shq(b.cwd)} || { printf '\\036cwd-reset'; exit 1; }\n` : "") + `${cmd}\n__rc=$?\nprintf '\\036%s' "$(pwd)"\nexit $__rc`;
     const r = await execIn(["sh", "-c", script], BD_TIMEOUT);
     let out = r.stdout || "";
     const k = out.lastIndexOf("\x1e");
+    if (r.exit_code === 1 && out === "\x1ecwd-reset") {
+      b.cwd = "";
+      keepBuild(b);
+      return { ...r, stdout: "", stderr: (r.stderr || "") + "Working directory cleared. The next command starts in the default directory." };
+    }
     if (k >= 0) { const d = out.slice(k + 1).trim(); if (d.startsWith("/")) b.cwd = d; out = out.slice(0, k); keepBuild(b); }
     return { ...r, stdout: out };
   }
