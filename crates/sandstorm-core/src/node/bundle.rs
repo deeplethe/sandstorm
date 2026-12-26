@@ -271,6 +271,15 @@ pub fn build(cfg: &RuntimeConfig, req: &BuildRequest<'_>) -> Result<Layout> {
         // underneath it. Say so rather than appearing to restore.
         bail!("{id} already has a mounted layer; it cannot be restored over");
     }
+    // The overlay is a mount in this process's view of the file system, and
+    // that view does not outlive the process when the node runs in its own
+    // mount namespace, nor a reboot anywhere. What the layer is mounted over
+    // is recorded beside the spec, so `ensure_mounted` can put it back.
+    std::fs::write(
+        l.bundle.join(LOWER),
+        template_rootfs.to_string_lossy().as_bytes(),
+    )
+    .context("recording the template root")?;
 
     let config = oci_spec(id, &l.merged, spec, port, volume, netns)?;
     std::fs::write(
@@ -279,6 +288,52 @@ pub fn build(cfg: &RuntimeConfig, req: &BuildRequest<'_>) -> Result<Layout> {
     )
     .context("writing config.json")?;
     Ok(l)
+}
+
+/// Beside `config.json`: the template root a layer was mounted over.
+const LOWER: &str = "lower";
+
+/// Mount a sandbox's layer again if this process does not have it mounted.
+///
+/// `build` mounts the overlay once, when the sandbox is created. A running
+/// sandbox keeps its own view of that mount; a checkpointed one has no
+/// process left to hold it. So after a restart of a node that runs in its
+/// own mount namespace, which the packaged systemd unit gives it, or after
+/// a reboot, the spec names a root directory that is empty and
+/// `runsc restore` exits 128 on every try: the snapshot cannot be woken.
+///
+/// Cheap when there is nothing to do: a mounted root is never empty, so one
+/// directory read answers it and no process is started.
+pub fn ensure_mounted(bundle: &Path) -> Result<()> {
+    let Some(merged) = std::fs::read(bundle.join("config.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|spec| spec["root"]["path"].as_str().map(PathBuf::from))
+    else {
+        // Not a bundle `build` wrote: the engine says what is wrong with it.
+        return Ok(());
+    };
+    let empty = std::fs::read_dir(&merged).map(|mut entries| entries.next().is_none());
+    if !matches!(empty, Ok(true)) || is_mounted(&merged)? {
+        return Ok(());
+    }
+    let Some(layer) = merged.parent() else {
+        return Ok(());
+    };
+    let lower = std::fs::read_to_string(bundle.join(LOWER)).with_context(|| {
+        format!(
+            "{} is not mounted, and its bundle does not say what it was mounted over: \
+             the sandbox was created before nodes recorded that",
+            merged.display()
+        )
+    })?;
+    mount_overlay(
+        Path::new(&lower),
+        &layer.join("upper"),
+        &layer.join("work"),
+        &merged,
+    )
+    .with_context(|| format!("mounting {} again", merged.display()))
 }
 
 /// Unmount the overlay, leaving the layer's directories in place.
@@ -496,6 +551,48 @@ fn oci_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A bundle and the empty, unmounted root its spec names.
+    fn unmounted() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let td = tempfile::TempDir::new().unwrap();
+        let bundle = td.path().join("bundles/sb1");
+        let merged = td.path().join("layers/sb1/merged");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(&merged).unwrap();
+        let spec = json!({ "root": { "path": merged.to_string_lossy() } });
+        std::fs::write(
+            bundle.join("config.json"),
+            serde_json::to_vec(&spec).unwrap(),
+        )
+        .unwrap();
+        (td, bundle, merged)
+    }
+
+    /// A root that is empty and not mounted cannot be restored into. Without
+    /// a record of what it was mounted over, say so, rather than hand the
+    /// engine an empty directory.
+    #[test]
+    fn an_unmounted_layer_without_a_record_is_named() {
+        let (_td, bundle, _) = unmounted();
+        let err = ensure_mounted(&bundle).unwrap_err();
+        assert!(format!("{err:#}").contains("is not mounted"), "{err:#}");
+    }
+
+    /// A root with files in it is mounted, or is not an overlay of ours.
+    /// Either way there is nothing to do, and nothing is run to find out.
+    #[test]
+    fn a_layer_with_files_is_left_alone() {
+        let (_td, bundle, merged) = unmounted();
+        std::fs::write(merged.join("bin"), b"").unwrap();
+        ensure_mounted(&bundle).unwrap();
+    }
+
+    /// A directory without a spec is not ours to judge.
+    #[test]
+    fn a_directory_that_is_not_a_bundle_is_left_to_the_engine() {
+        let td = tempfile::TempDir::new().unwrap();
+        ensure_mounted(td.path()).unwrap();
+    }
 
     fn spec() -> TemplateSpec {
         TemplateSpec {

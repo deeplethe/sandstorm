@@ -186,7 +186,21 @@ pub fn setup_started(
 ) -> Result<(Slot, Pending)> {
     let s = named(cfg.slot(id, index)?);
 
-    if !std::path::Path::new(&format!("{NETNS_DIR}/{}", s.netns)).exists() {
+    let handle = format!("{NETNS_DIR}/{}", s.netns);
+    if std::path::Path::new(&handle).exists() && !is_namespace(&handle) {
+        // The file of a namespace, with no namespace on it. `ip netns add`
+        // mounts the namespace on that file, and the mount belongs to the
+        // mount namespace of the node that made it. A node that was stopped
+        // while it still held this sandbox's network leaves the file for its
+        // successor, and every `ip -n` on it fails with "Invalid argument":
+        // the sandbox could not be restored again. Nothing runs in it here,
+        // so clear the file and what is left of the veth, and build again.
+        tracing::warn!(%id, netns = %s.netns, "a namespace file with no namespace on it; building the network again");
+        let _ = run("removing netns", &["ip", "netns", "del", &s.netns]);
+        let _ = std::fs::remove_file(&handle);
+        let _ = run("removing veth", &["ip", "link", "del", &s.host_if]);
+    }
+    if !std::path::Path::new(&handle).exists() {
         // A namespace built ahead of time, if there is one: what is left is
         // naming and addressing it. Anything that goes wrong on the way
         // falls through to building it here, as without a pool.
@@ -293,6 +307,27 @@ pub fn setup_started(
 }
 
 const NETNS_DIR: &str = "/var/run/netns";
+
+/// Whether `path` has a namespace mounted on it, as `ip netns add` leaves
+/// it, and is not only the file one was mounted on. Asked of the file
+/// system rather than of `ip`, so it costs no process: a namespace handle
+/// is on nsfs.
+fn is_namespace(path: &str) -> bool {
+    const NSFS_MAGIC: i64 = 0x6e73_6673;
+    let Ok(path) = std::ffi::CString::new(path) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid C string and `st` is a statfs to write to.
+    let (rc, kind) = unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        let rc = libc::statfs(path.as_ptr(), &mut st);
+        // The type of `f_type` differs between C libraries.
+        #[allow(clippy::unnecessary_cast)]
+        let kind = st.f_type as i64;
+        (rc, kind)
+    };
+    rc == 0 && kind == NSFS_MAGIC
+}
 
 /// Which veth a namespace from the pool has, keyed by the namespace's name:
 /// "<host end> <sandbox end>". A claimed namespace keeps its pooled
@@ -1427,6 +1462,22 @@ pub fn install_rules(cfg: &NetConfig) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A plain file where a namespace handle should be is not a namespace:
+    /// that is what a restarted node finds for a sandbox whose network its
+    /// predecessor had not released.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_without_a_namespace_on_it_is_not_a_namespace() {
+        use super::is_namespace;
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("sandstorm-sb1");
+        std::fs::write(&file, b"").unwrap();
+        assert!(!is_namespace(&file.to_string_lossy()));
+        assert!(!is_namespace(&dir.path().join("missing").to_string_lossy()));
+        // This process's own network namespace is one.
+        assert!(is_namespace("/proc/self/ns/net"));
+    }
+
     /// A repeat of a destroy that has finished. The veth under the sandbox's
     /// name is someone else's by now: here, a dummy of that name. Needs root
     /// to make one.
