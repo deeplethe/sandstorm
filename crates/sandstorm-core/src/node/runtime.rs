@@ -714,7 +714,8 @@ impl Runtime {
         // detached sandbox, and a cold start needs the template and port
         // anyway. The archive goes down before the overlay is mounted.
         let archive = self.archive_path(id);
-        let restore_from = archive.exists().then_some(archive.as_path());
+        let attaching = archive.exists();
+        let restore_from = attaching.then_some(archive.as_path());
         if restore_from.is_some() {
             if self.tier_of(id)?.is_some() {
                 bail!("{id} is already on this node; it cannot be restored over");
@@ -834,7 +835,7 @@ impl Runtime {
             // A fork: restore from the tag's image. One image serves any
             // number of children, so nothing is copied -- measured on bm,
             // five children from one 14 MiB image in 226 ms.
-            Some(tag) => {
+            Some(tag) if !attaching => {
                 let image = self.tag_path(tag)?;
                 if !image.is_dir() {
                     bail!("tag {tag} is not on this node (no {})", image.display());
@@ -845,10 +846,13 @@ impl Runtime {
                     .restore(id, &bundle, &image)
                     .with_context(|| format!("forking {id} from tag {tag}"))?;
             }
-            None => self.engine.boot(id, &bundle)?,
+            // Also a fork that was detached: its archive holds its files as
+            // it left them, and its tag's image holds its parent's memory
+            // and files as they were at the branch.
+            _ => self.engine.boot(id, &bundle)?,
         }
         self.finish_net(id, veth)?;
-        if from_tag.is_some() {
+        if from_tag.is_some() && !attaching {
             self.note_restored(id);
         }
         // Whatever it was before, it is running now.
@@ -2147,6 +2151,12 @@ mod backend_tests {
             let b = cfg.work_dir.join("bundles").join(req.id);
             std::fs::create_dir_all(&b)?;
             std::fs::write(b.join("config.json"), "{}")?;
+            if let Some(archive) = req.restore_from {
+                std::fs::write(
+                    b.join("laid-down-from"),
+                    archive.to_string_lossy().as_bytes(),
+                )?;
+            }
             self.log(format!("prepare {}", req.id));
             Ok(b)
         }
@@ -2481,6 +2491,51 @@ mod backend_tests {
         assert!(!partial.exists());
         rt.clear_interrupted_exports();
         assert_eq!(rec.0.lock().len(), 1);
+    }
+
+    /// A fork starts from its tag once. With an archive of its own it was
+    /// detached, and comes back from that, cold, as any sandbox does: the
+    /// tag's image is its parent at the branch, not the fork as it left.
+    #[test]
+    fn a_fork_starts_from_its_tag_and_comes_back_from_its_archive() {
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        std::fs::create_dir_all(dir.path().join("templates/py/rootfs")).unwrap();
+        let tag = dir.path().join("tags/t1");
+        std::fs::create_dir_all(&tag).unwrap();
+        std::fs::write(tag.join("checkpoint.img"), b"pages").unwrap();
+        let spec = serde_json::json!({"args": ["x"], "ro_binds": []});
+        let create = || {
+            rt.create(&CreateRequest {
+                id: "child",
+                template: "py",
+                spec: &spec,
+                port: 8080,
+                volume: None,
+                net_index: None,
+                from_tag: Some("t1"),
+                gateway_port: None,
+                token: "",
+                egress: &Default::default(),
+            })
+        };
+        let bundle = dir.path().join("bundles/child");
+        let laid_down_from = || std::fs::read_to_string(bundle.join("laid-down-from"));
+
+        create().unwrap();
+        assert_eq!(rec.0.lock().last().unwrap(), "restore child t1");
+        assert!(laid_down_from().is_err());
+
+        // Detached since: an archive of its own, and nothing on the node.
+        std::fs::remove_dir_all(&bundle).unwrap();
+        let archive = rt.archive_path("child");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"the fork's own").unwrap();
+        create().unwrap();
+        assert_eq!(rec.0.lock().last().unwrap(), "boot child");
+        assert!(laid_down_from()
+            .unwrap()
+            .ends_with("volumes/child/_archive/layer.tar.zst"));
     }
 
     #[test]
