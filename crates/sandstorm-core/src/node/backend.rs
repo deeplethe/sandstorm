@@ -105,8 +105,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Whether a sandbox's writes are kept by the engine and not in `layer`:
     /// they are in its checkpoint image, and `layer` holds only what an
     /// archive laid down. Detach then asks for them (`export_writes`) before
-    /// it archives the layer and drops the image. False for an engine whose
-    /// sandbox writes to a disk in its layer and whose image holds that disk.
+    /// it archives the layer and drops the image, and a tag carries the
+    /// layer beside its image. False for an engine whose sandbox writes to a
+    /// disk in its layer and whose image holds that disk.
     fn writes_outside_layer(&self) -> bool {
         false
     }

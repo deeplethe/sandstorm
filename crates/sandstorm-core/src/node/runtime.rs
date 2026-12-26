@@ -715,15 +715,29 @@ impl Runtime {
         // anyway. The archive goes down before the overlay is mounted.
         let archive = self.archive_path(id);
         let attaching = archive.exists();
-        let restore_from = attaching.then_some(archive.as_path());
-        if restore_from.is_some() {
+        // A fork's first start. Its parent's layer is not in the tag's image
+        // where the engine keeps writes itself, so `branch` put the archive
+        // that layer came from beside the image, and it goes down the same
+        // way. Not when the fork is coming back from an archive of its own.
+        let tag_layer = match from_tag {
+            Some(tag) if !attaching => {
+                Some(self.tag_path(tag)?.join(TAG_LAYER)).filter(|layer| layer.is_file())
+            }
+            _ => None,
+        };
+        let restore_from = if attaching {
+            Some(archive.as_path())
+        } else {
+            tag_layer.as_deref()
+        };
+        if let Some(from) = restore_from {
             if self.tier_of(id)?.is_some() {
                 bail!("{id} is already on this node; it cannot be restored over");
             }
             // A failed prepare or boot can leave a partial layer, or a mounted
             // one. Rebuild from the archive rather than trusting either.
             self.reap_with_net(id)?;
-            tracing::info!(%id, archive = %archive.display(), "restoring detached layer");
+            tracing::info!(%id, archive = %from.display(), "restoring detached layer");
         }
 
         // Its own network namespace. Each sandbox is alone on a /30, so the
@@ -793,6 +807,11 @@ impl Runtime {
                 },
             )
             .with_context(|| format!("building bundle for {id}"))?;
+        // Kept for this sandbox's own forks, which need it as much.
+        if let Some(layer) = &tag_layer {
+            link_or_copy(layer, &bundle.join(TAG_LAYER))
+                .with_context(|| format!("keeping the layer {id} was forked with"))?;
+        }
 
         tracing::info!(%id, %template, port, ?volume, "create");
 
@@ -950,6 +969,25 @@ impl Runtime {
                 })?;
                 return Err(error)
                     .with_context(|| format!("restoring {id} after branching it into {tag}"));
+            }
+        }
+
+        // The image holds what the engine kept of the parent's writes. A
+        // parent whose layer was laid down from an archive has the rest
+        // there, unchanged since: such a sandbox does not write to its
+        // layer. The tag carries that archive, or a child would start
+        // without those files. It is the parent's own when it was detached,
+        // and the one it was forked with when it was not.
+        if self.engine.writes_outside_layer() {
+            let laid_down_from = [self.archive_path(id), bundle.join(TAG_LAYER)]
+                .into_iter()
+                .find(|archive| archive.is_file());
+            if let Some(archive) = laid_down_from {
+                if let Err(error) = link_or_copy(&archive, &image.join(TAG_LAYER)) {
+                    std::fs::remove_dir_all(&image).ok();
+                    return Err(error)
+                        .with_context(|| format!("giving tag {tag} the layer of {id}"));
+                }
             }
         }
 
@@ -2493,6 +2531,37 @@ mod backend_tests {
         assert_eq!(rec.0.lock().len(), 1);
     }
 
+    /// A parent whose layer came from an archive has files no image holds,
+    /// so its tag carries that archive: its own if it was detached, else the
+    /// one it was forked with.
+    #[test]
+    fn a_tag_carries_the_archive_its_parent_was_laid_down_from() {
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        let forked_with = dir.path().join("bundles/sb1").join(TAG_LAYER);
+        std::fs::write(&forked_with, b"forked with").unwrap();
+        let carried = |tag: &str| std::fs::read(dir.path().join("tags").join(tag).join(TAG_LAYER));
+
+        // An engine whose image holds the layer needs nothing beside it.
+        rt.branch("sb1", "plain").unwrap();
+        assert!(carried("plain").is_err());
+
+        rec.3.store(true, std::sync::atomic::Ordering::Relaxed);
+        let size = rt.branch("sb1", "t1").unwrap();
+        assert_eq!(carried("t1").unwrap(), b"forked with");
+        assert_eq!(size, dir_size(&dir.path().join("tags/t1")));
+
+        let archive = rt.archive_path("sb1");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"detached with").unwrap();
+        rt.branch("sb1", "t2").unwrap();
+        assert_eq!(carried("t2").unwrap(), b"detached with");
+        // Taken again over a link to itself, the archive is still whole.
+        link_or_copy(&archive, &dir.path().join("tags/t2").join(TAG_LAYER)).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), b"detached with");
+        assert_eq!(carried("t2").unwrap(), b"detached with");
+    }
+
     /// A fork starts from its tag once. With an archive of its own it was
     /// detached, and comes back from that, cold, as any sandbox does: the
     /// tag's image is its parent at the branch, not the fork as it left.
@@ -2504,6 +2573,7 @@ mod backend_tests {
         let tag = dir.path().join("tags/t1");
         std::fs::create_dir_all(&tag).unwrap();
         std::fs::write(tag.join("checkpoint.img"), b"pages").unwrap();
+        std::fs::write(tag.join(TAG_LAYER), b"the parent's layer").unwrap();
         let spec = serde_json::json!({"args": ["x"], "ro_binds": []});
         let create = || {
             rt.create(&CreateRequest {
@@ -2520,11 +2590,15 @@ mod backend_tests {
             })
         };
         let bundle = dir.path().join("bundles/child");
-        let laid_down_from = || std::fs::read_to_string(bundle.join("laid-down-from"));
+        let laid_down_from = || std::fs::read_to_string(bundle.join("laid-down-from")).unwrap();
 
         create().unwrap();
         assert_eq!(rec.0.lock().last().unwrap(), "restore child t1");
-        assert!(laid_down_from().is_err());
+        assert!(laid_down_from().ends_with("tags/t1/layer.tar.zst"));
+        assert_eq!(
+            std::fs::read(bundle.join(TAG_LAYER)).unwrap(),
+            b"the parent's layer"
+        );
 
         // Detached since: an archive of its own, and nothing on the node.
         std::fs::remove_dir_all(&bundle).unwrap();
@@ -2533,9 +2607,8 @@ mod backend_tests {
         std::fs::write(&archive, b"the fork's own").unwrap();
         create().unwrap();
         assert_eq!(rec.0.lock().last().unwrap(), "boot child");
-        assert!(laid_down_from()
-            .unwrap()
-            .ends_with("volumes/child/_archive/layer.tar.zst"));
+        assert!(laid_down_from().ends_with("volumes/child/_archive/layer.tar.zst"));
+        assert!(!bundle.join(TAG_LAYER).exists());
     }
 
     #[test]
@@ -2850,6 +2923,27 @@ fn publish(from: &Path, to: &Path) -> Result<()> {
         bail!("{} already exists", to.display());
     }
     std::fs::rename(from, to).with_context(|| format!("publishing {}", to.display()))
+}
+
+/// The archive a sandbox's layer was laid down from: beside a tag's image
+/// for its children, and in a child's bundle for its own. A plain file, so a
+/// tag's is listed and fetched with the image.
+const TAG_LAYER: &str = "layer.tar.zst";
+
+/// A hard link where both are on one filesystem, a copy where they are not.
+/// For files that are replaced by a rename and never written in place. The
+/// copy is renamed into place too: `to` may already be a link to `from`,
+/// and writing through it would empty both.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    let temporary = to.with_file_name(format!(".layer-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let copied = std::fs::copy(from, &temporary).and_then(|_| std::fs::rename(&temporary, to));
+    if copied.is_err() {
+        std::fs::remove_file(&temporary).ok();
+    }
+    copied.with_context(|| format!("copying {} to {}", from.display(), to.display()))
 }
 
 fn dir_size(p: &std::path::Path) -> u64 {
