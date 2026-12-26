@@ -714,15 +714,30 @@ impl Runtime {
         // detached sandbox, and a cold start needs the template and port
         // anyway. The archive goes down before the overlay is mounted.
         let archive = self.archive_path(id);
-        let restore_from = archive.exists().then_some(archive.as_path());
-        if restore_from.is_some() {
+        let attaching = archive.exists();
+        // A fork's first start. Its parent's layer is not in the tag's image
+        // where the engine keeps writes itself, so `branch` put the archive
+        // that layer came from beside the image, and it goes down the same
+        // way. Not when the fork is coming back from an archive of its own.
+        let tag_layer = match from_tag {
+            Some(tag) if !attaching => {
+                Some(self.tag_path(tag)?.join(TAG_LAYER)).filter(|layer| layer.is_file())
+            }
+            _ => None,
+        };
+        let restore_from = if attaching {
+            Some(archive.as_path())
+        } else {
+            tag_layer.as_deref()
+        };
+        if let Some(from) = restore_from {
             if self.tier_of(id)?.is_some() {
                 bail!("{id} is already on this node; it cannot be restored over");
             }
             // A failed prepare or boot can leave a partial layer, or a mounted
             // one. Rebuild from the archive rather than trusting either.
             self.reap_with_net(id)?;
-            tracing::info!(%id, archive = %archive.display(), "restoring detached layer");
+            tracing::info!(%id, archive = %from.display(), "restoring detached layer");
         }
 
         // Its own network namespace. Each sandbox is alone on a /30, so the
@@ -792,6 +807,11 @@ impl Runtime {
                 },
             )
             .with_context(|| format!("building bundle for {id}"))?;
+        // Kept for this sandbox's own forks, which need it as much.
+        if let Some(layer) = &tag_layer {
+            link_or_copy(layer, &bundle.join(TAG_LAYER))
+                .with_context(|| format!("keeping the layer {id} was forked with"))?;
+        }
 
         tracing::info!(%id, %template, port, ?volume, "create");
 
@@ -834,7 +854,7 @@ impl Runtime {
             // A fork: restore from the tag's image. One image serves any
             // number of children, so nothing is copied -- measured on bm,
             // five children from one 14 MiB image in 226 ms.
-            Some(tag) => {
+            Some(tag) if !attaching => {
                 let image = self.tag_path(tag)?;
                 if !image.is_dir() {
                     bail!("tag {tag} is not on this node (no {})", image.display());
@@ -845,10 +865,13 @@ impl Runtime {
                     .restore(id, &bundle, &image)
                     .with_context(|| format!("forking {id} from tag {tag}"))?;
             }
-            None => self.engine.boot(id, &bundle)?,
+            // Also a fork that was detached: its archive holds its files as
+            // it left them, and its tag's image holds its parent's memory
+            // and files as they were at the branch.
+            _ => self.engine.boot(id, &bundle)?,
         }
         self.finish_net(id, veth)?;
-        if from_tag.is_some() {
+        if from_tag.is_some() && !attaching {
             self.note_restored(id);
         }
         // Whatever it was before, it is running now.
@@ -946,6 +969,25 @@ impl Runtime {
                 })?;
                 return Err(error)
                     .with_context(|| format!("restoring {id} after branching it into {tag}"));
+            }
+        }
+
+        // The image holds what the engine kept of the parent's writes. A
+        // parent whose layer was laid down from an archive has the rest
+        // there, unchanged since: such a sandbox does not write to its
+        // layer. The tag carries that archive, or a child would start
+        // without those files. It is the parent's own when it was detached,
+        // and the one it was forked with when it was not.
+        if self.engine.writes_outside_layer() {
+            let laid_down_from = [self.archive_path(id), bundle.join(TAG_LAYER)]
+                .into_iter()
+                .find(|archive| archive.is_file());
+            if let Some(archive) = laid_down_from {
+                if let Err(error) = link_or_copy(&archive, &image.join(TAG_LAYER)) {
+                    std::fs::remove_dir_all(&image).ok();
+                    return Err(error)
+                        .with_context(|| format!("giving tag {tag} the layer of {id}"));
+                }
             }
         }
 
@@ -1277,6 +1319,7 @@ impl Runtime {
             (Tier::Hot, Tier::Snapshot) => self.checkpoint(id),
             (Tier::Snapshot, Tier::Hot) => self.restore(id),
             (Tier::Snapshot, Tier::Detached) => {
+                self.export_writes(id)?;
                 self.detach(id)?;
                 self.egress.clear(id)
             }
@@ -1499,6 +1542,77 @@ impl Runtime {
         }
     }
 
+    /// Fetch what `id` wrote that its layer does not hold, for the detach
+    /// that follows to archive with the layer. Detached keeps the files and
+    /// drops the memory, so nothing a sandbox wrote may exist only in its
+    /// image when the image goes.
+    fn export_writes(&self, id: &str) -> Result<()> {
+        if !self.engine.writes_outside_layer() {
+            return Ok(());
+        }
+        // Taken already: a detach that failed after its export is being
+        // tried again. It is not taken twice, and could not be once the
+        // layer is unmounted. It is this image's, being beside it.
+        let dest = bundle::export_path(&self.cfg, id);
+        if dest.is_file() {
+            return Ok(());
+        }
+        let partial = dest.with_file_name(".export.partial");
+        let bundle = self.cfg.work_dir.join("bundles").join(id);
+        let image = self.cfg.work_dir.join("snapshots").join(id);
+        // The engine may bring the sandbox up to ask it. Marked for that
+        // long, so a node that dies in between knows the sandbox it finds
+        // is not one that was running (`clear_interrupted_exports`).
+        let pending = bundle::export_pending(&self.cfg, id);
+        std::fs::write(&pending, "").with_context(|| format!("marking the export of {id}"))?;
+        // It has its network for that long too, and is refused connections:
+        // it is not serving. Releasing the network drops both again, as
+        // after a checkpoint.
+        let exported = self.ensure_net(id).and_then(|()| {
+            self.refuse_connections(id);
+            self.engine.export_writes(id, &bundle, &image, &partial)
+        });
+        self.release_net(id);
+        // Whole, or not there. An engine with nothing to export wrote no
+        // file, and an empty one records that it was asked.
+        let kept = exported.and_then(|()| {
+            if !partial.exists() {
+                std::fs::write(&partial, [])?;
+            }
+            std::fs::rename(&partial, &dest).context("keeping the export")
+        });
+        let _ = std::fs::remove_file(&pending);
+        if kept.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        kept.with_context(|| format!("exporting what {id} wrote"))
+    }
+
+    /// Remove what a node that died during an export left behind: the
+    /// sandbox, brought up by the engine to be asked for its writes, and
+    /// paused. It is not the sandbox running, and nothing would resume it.
+    /// Its image was only read, so with the leftover gone it is a snapshot
+    /// again. Called when the node starts, before it looks at what it holds.
+    pub fn clear_interrupted_exports(&self) {
+        let Ok(layers) = std::fs::read_dir(self.cfg.work_dir.join("layers")) else {
+            return;
+        };
+        for layer in layers.flatten() {
+            let id = layer.file_name().to_string_lossy().into_owned();
+            let pending = bundle::export_pending(&self.cfg, &id);
+            if !pending.exists() {
+                continue;
+            }
+            tracing::warn!(%id, "removing a sandbox left up by an interrupted export");
+            self.engine.remove(&id);
+            self.release_net(&id);
+            let export = bundle::export_path(&self.cfg, &id);
+            let _ = std::fs::remove_file(export.with_file_name(".export.partial"));
+            let _ = std::fs::remove_file(&export);
+            let _ = std::fs::remove_file(&pending);
+        }
+    }
+
     /// Everything local goes into one archive on the volume. Measured on bm
     /// with 30k files: one tar+zstd round trip is 16.1 s against 57 s for
     /// per-file copies onto the volume, because the volume pays per file.
@@ -1513,8 +1627,16 @@ impl Runtime {
         self.engine.unmount(&self.cfg, id)?;
 
         // Only what this sandbox wrote: the template under it would be the
-        // same bytes for every sandbox on the node.
-        let layer = self.engine.layer(&self.cfg, id);
+        // same bytes for every sandbox on the node. Where the engine exported
+        // writes the layer did not hold, they are laid over a hard-linked
+        // copy of the layer and the copy is archived, so the layer itself is
+        // as it was if this fails.
+        let staged = bundle::staged_layer(&self.cfg, id)
+            .with_context(|| format!("laying what {id} wrote over its layer"))?;
+        let layer = match &staged {
+            Some(stage) => stage.clone(),
+            None => self.engine.layer(&self.cfg, id),
+        };
         let arc_dir = self.cfg.volume_root.join(id).join("_archive");
         std::fs::create_dir_all(&arc_dir)?;
         let arc = arc_dir.join("layer.tar.zst");
@@ -1590,6 +1712,7 @@ impl Runtime {
         })();
         drop(output);
         if let Err(error) = archived {
+            bundle::drop_staged(&self.cfg, id);
             std::fs::remove_file(&temporary).context(format!(
                 "removing failed temporary archive after: {error:#}"
             ))?;
@@ -2045,6 +2168,8 @@ mod backend_tests {
         Mutex<Vec<String>>,
         std::sync::atomic::AtomicBool,
         std::sync::atomic::AtomicBool,
+        /// Set: it keeps a sandbox's writes itself, as runsc does.
+        std::sync::atomic::AtomicBool,
     );
 
     impl Recorder {
@@ -2064,6 +2189,12 @@ mod backend_tests {
             let b = cfg.work_dir.join("bundles").join(req.id);
             std::fs::create_dir_all(&b)?;
             std::fs::write(b.join("config.json"), "{}")?;
+            if let Some(archive) = req.restore_from {
+                std::fs::write(
+                    b.join("laid-down-from"),
+                    archive.to_string_lossy().as_bytes(),
+                )?;
+            }
             self.log(format!("prepare {}", req.id));
             Ok(b)
         }
@@ -2102,6 +2233,20 @@ mod backend_tests {
         fn validate(&self, image: &Path) -> Result<()> {
             if !image.join("checkpoint.img").is_file() {
                 bail!("no checkpoint.img");
+            }
+            Ok(())
+        }
+        fn writes_outside_layer(&self) -> bool {
+            self.3.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn export_writes(&self, id: &str, _: &Path, _: &Path, dest: &Path) -> Result<()> {
+            self.log(format!("export {id}"));
+            // With `.1` set it has nothing to export, and writes no file.
+            if !self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(dest, b"tar")?;
+            }
+            if self.2.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                bail!("injected export failure");
             }
             Ok(())
         }
@@ -2322,6 +2467,148 @@ mod backend_tests {
         );
         // A tag that exists is never overwritten.
         assert!(rt.branch("sb1", "t1").is_err());
+    }
+
+    /// Only an engine that keeps a sandbox's writes itself is asked for
+    /// them, once for an image, and an export that failed is not left for
+    /// detach to archive.
+    #[test]
+    fn detach_asks_the_engine_for_writes_its_layer_does_not_hold() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        for made in ["layers/sb1", "snapshots/sb1"] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        let export = bundle::export_path(&rt.cfg, "sb1");
+
+        rt.export_writes("sb1").unwrap();
+        assert!(rec.0.lock().is_empty());
+
+        rec.3.store(true, Relaxed);
+        rt.export_writes("sb1").unwrap();
+        assert_eq!(std::fs::read(&export).unwrap(), b"tar");
+        // A detach tried again finds the export beside the image.
+        rt.export_writes("sb1").unwrap();
+        assert_eq!(*rec.0.lock(), ["export sb1"]);
+
+        std::fs::remove_file(&export).unwrap();
+        rec.2.store(true, Relaxed);
+        let error = rt.export_writes("sb1").unwrap_err();
+        assert!(format!("{error:#}").contains("injected export failure"));
+        assert_eq!(
+            std::fs::read_dir(export.parent().unwrap()).unwrap().count(),
+            0
+        );
+        assert!(!bundle::export_pending(&rt.cfg, "sb1").exists());
+
+        // Nothing to export is remembered too, as an empty export.
+        rec.1.store(true, Relaxed);
+        rt.export_writes("sb1").unwrap();
+        assert_eq!(std::fs::read(&export).unwrap(), b"");
+    }
+
+    /// A node that died during an export finds the sandbox the engine had
+    /// brought up for it. It is removed, and only where an export is marked.
+    #[test]
+    fn a_sandbox_left_up_by_an_interrupted_export_is_removed_at_start() {
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        for id in ["sb1", "sb2"] {
+            std::fs::create_dir_all(dir.path().join("layers").join(id)).unwrap();
+            std::fs::create_dir_all(dir.path().join("snapshots").join(id)).unwrap();
+        }
+        let pending = bundle::export_pending(&rt.cfg, "sb1");
+        let partial = bundle::export_path(&rt.cfg, "sb1").with_file_name(".export.partial");
+        std::fs::write(&pending, "").unwrap();
+        std::fs::write(&partial, b"half a tar").unwrap();
+
+        rt.clear_interrupted_exports();
+        assert_eq!(*rec.0.lock(), ["remove sb1"]);
+        assert!(!pending.exists());
+        assert!(!partial.exists());
+        rt.clear_interrupted_exports();
+        assert_eq!(rec.0.lock().len(), 1);
+    }
+
+    /// A parent whose layer came from an archive has files no image holds,
+    /// so its tag carries that archive: its own if it was detached, else the
+    /// one it was forked with.
+    #[test]
+    fn a_tag_carries_the_archive_its_parent_was_laid_down_from() {
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        let forked_with = dir.path().join("bundles/sb1").join(TAG_LAYER);
+        std::fs::write(&forked_with, b"forked with").unwrap();
+        let carried = |tag: &str| std::fs::read(dir.path().join("tags").join(tag).join(TAG_LAYER));
+
+        // An engine whose image holds the layer needs nothing beside it.
+        rt.branch("sb1", "plain").unwrap();
+        assert!(carried("plain").is_err());
+
+        rec.3.store(true, std::sync::atomic::Ordering::Relaxed);
+        let size = rt.branch("sb1", "t1").unwrap();
+        assert_eq!(carried("t1").unwrap(), b"forked with");
+        assert_eq!(size, dir_size(&dir.path().join("tags/t1")));
+
+        let archive = rt.archive_path("sb1");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"detached with").unwrap();
+        rt.branch("sb1", "t2").unwrap();
+        assert_eq!(carried("t2").unwrap(), b"detached with");
+        // Taken again over a link to itself, the archive is still whole.
+        link_or_copy(&archive, &dir.path().join("tags/t2").join(TAG_LAYER)).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), b"detached with");
+        assert_eq!(carried("t2").unwrap(), b"detached with");
+    }
+
+    /// A fork starts from its tag once. With an archive of its own it was
+    /// detached, and comes back from that, cold, as any sandbox does: the
+    /// tag's image is its parent at the branch, not the fork as it left.
+    #[test]
+    fn a_fork_starts_from_its_tag_and_comes_back_from_its_archive() {
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        std::fs::create_dir_all(dir.path().join("templates/py/rootfs")).unwrap();
+        let tag = dir.path().join("tags/t1");
+        std::fs::create_dir_all(&tag).unwrap();
+        std::fs::write(tag.join("checkpoint.img"), b"pages").unwrap();
+        std::fs::write(tag.join(TAG_LAYER), b"the parent's layer").unwrap();
+        let spec = serde_json::json!({"args": ["x"], "ro_binds": []});
+        let create = || {
+            rt.create(&CreateRequest {
+                id: "child",
+                template: "py",
+                spec: &spec,
+                port: 8080,
+                volume: None,
+                net_index: None,
+                from_tag: Some("t1"),
+                gateway_port: None,
+                token: "",
+                egress: &Default::default(),
+            })
+        };
+        let bundle = dir.path().join("bundles/child");
+        let laid_down_from = || std::fs::read_to_string(bundle.join("laid-down-from")).unwrap();
+
+        create().unwrap();
+        assert_eq!(rec.0.lock().last().unwrap(), "restore child t1");
+        assert!(laid_down_from().ends_with("tags/t1/layer.tar.zst"));
+        assert_eq!(
+            std::fs::read(bundle.join(TAG_LAYER)).unwrap(),
+            b"the parent's layer"
+        );
+
+        // Detached since: an archive of its own, and nothing on the node.
+        std::fs::remove_dir_all(&bundle).unwrap();
+        let archive = rt.archive_path("child");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        std::fs::write(&archive, b"the fork's own").unwrap();
+        create().unwrap();
+        assert_eq!(rec.0.lock().last().unwrap(), "boot child");
+        assert!(laid_down_from().ends_with("volumes/child/_archive/layer.tar.zst"));
+        assert!(!bundle.join(TAG_LAYER).exists());
     }
 
     #[test]
@@ -2636,6 +2923,27 @@ fn publish(from: &Path, to: &Path) -> Result<()> {
         bail!("{} already exists", to.display());
     }
     std::fs::rename(from, to).with_context(|| format!("publishing {}", to.display()))
+}
+
+/// The archive a sandbox's layer was laid down from: beside a tag's image
+/// for its children, and in a child's bundle for its own. A plain file, so a
+/// tag's is listed and fetched with the image.
+const TAG_LAYER: &str = "layer.tar.zst";
+
+/// A hard link where both are on one filesystem, a copy where they are not.
+/// For files that are replaced by a rename and never written in place. The
+/// copy is renamed into place too: `to` may already be a link to `from`,
+/// and writing through it would empty both.
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::hard_link(from, to).is_ok() {
+        return Ok(());
+    }
+    let temporary = to.with_file_name(format!(".layer-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let copied = std::fs::copy(from, &temporary).and_then(|_| std::fs::rename(&temporary, to));
+    if copied.is_err() {
+        std::fs::remove_file(&temporary).ok();
+    }
+    copied.with_context(|| format!("copying {} to {}", from.display(), to.display()))
 }
 
 fn dir_size(p: &std::path::Path) -> u64 {

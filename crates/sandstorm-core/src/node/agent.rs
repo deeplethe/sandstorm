@@ -249,6 +249,7 @@ pub async fn serve_listen(cfg: NodeConfig, listen: SocketAddr) -> Result<()> {
     net::install_rules(&cfg.runtime.net).context("installing the sandbox network rules")?;
     let rt = Runtime::new(cfg.runtime.clone())?;
     tags::clear_partial(&rt.tags_dir());
+    rt.clear_interrupted_exports();
     let adopted = rt.observe()?;
     if !adopted.is_empty() {
         tracing::info!(count = adopted.len(), "re-adopted running sandboxes");

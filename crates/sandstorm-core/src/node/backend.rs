@@ -47,8 +47,9 @@ pub trait Backend: Send + Sync + 'static {
     /// layer keeps it, which is what makes re-adoption after a restart free.
     fn prepare(&self, cfg: &RuntimeConfig, req: &BuildRequest<'_>) -> Result<PathBuf>;
 
-    /// The directory holding everything this sandbox wrote, which detach
-    /// archives and a later `prepare` with `restore_from` unpacks again.
+    /// The directory holding what this sandbox wrote, which detach archives
+    /// and a later `prepare` with `restore_from` unpacks again. An engine
+    /// that keeps writes elsewhere says so in `writes_outside_layer`.
     fn layer(&self, cfg: &RuntimeConfig, id: &str) -> PathBuf;
 
     /// Stop using the layer, leaving it in place to be archived.
@@ -101,6 +102,25 @@ pub trait Backend: Send + Sync + 'static {
         Ok(false)
     }
 
+    /// Whether a sandbox's writes are kept by the engine and not in `layer`:
+    /// they are in its checkpoint image, and `layer` holds only what an
+    /// archive laid down. Detach then asks for them (`export_writes`) before
+    /// it archives the layer and drops the image, and a tag carries the
+    /// layer beside its image. False for an engine whose sandbox writes to a
+    /// disk in its layer and whose image holds that disk.
+    fn writes_outside_layer(&self) -> bool {
+        false
+    }
+
+    /// Write what `id` wrote outside its layer into `dest`, as a tar in the
+    /// form of an overlay's upper directory: a deleted entry is a 0,0
+    /// character device, a directory that replaced one is marked opaque.
+    /// `id` is checkpointed in `image` and not running, and is not running
+    /// afterwards either; `image` is only read.
+    fn export_writes(&self, _id: &str, _bundle: &Path, _image: &Path, _dest: &Path) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether the sandbox's veth must be named and addressed before it
     /// starts. runsc takes the device over as it finds it at boot; an engine
     /// that does not can start while the veth is still being set up
@@ -118,6 +138,10 @@ const RUNSC_TIMEOUT: Duration = Duration::from_secs(20);
 /// Checkpoint and restore do real work proportional to the sandbox's memory.
 /// Measured at 84 ms on bm, but a large sandbox on a loaded node is slower.
 const RUNSC_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// What `runsc tar rootfs-upper` answers when the rootfs has no overlay of
+/// runsc's own.
+const NO_OVERLAY: &str = "rootfs is not an overlayfs";
 
 /// gVisor. The default, and the only backend measured so far.
 ///
@@ -316,6 +340,44 @@ impl Backend for Runsc {
             ],
         )
         .inspect_err(|_| self.remove(id))
+    }
+
+    // runsc keeps what a sandbox writes to its root in an overlay of its
+    // own, inside the sandbox (`--overlay2=root:self`, its default since
+    // 2023). The upper directory on the host stays empty and the writes are
+    // in the checkpoint image, which is what restores and forks live on, and
+    // what detach drops. Measured with release-20261019.0: a detached
+    // sandbox's archive was 232 bytes and held one entry, `./`.
+    fn writes_outside_layer(&self) -> bool {
+        true
+    }
+
+    // `runsc tar rootfs-upper` hands the writes out, but only of a container
+    // that exists. So the sandbox is restored, paused at once so that it
+    // does no more, exported, and removed again. Measured from the snapshot
+    // tier: 0.3 s for 64 MiB of writes and 8 s for 512 MiB, most of it the
+    // export, which reads the data out of the image it was just restored
+    // from.
+    fn export_writes(&self, id: &str, bundle: &Path, image: &Path, dest: &Path) -> Result<()> {
+        self.restore(id, bundle, image)?;
+        let exported = self.run(&["pause", id], RUNSC_TIMEOUT).and_then(|_| {
+            self.run(
+                &["tar", "rootfs-upper", "--file", &dest.to_string_lossy(), id],
+                RUNSC_SNAPSHOT_TIMEOUT,
+            )
+        });
+        self.remove(id);
+        match exported {
+            Ok(_) => Ok(()),
+            // Run with its overlay off (`--overlay2=none`), runsc keeps
+            // nothing itself and says so. The writes are then in the layer,
+            // as for an engine that writes there.
+            Err(e) if format!("{e:#}").contains(NO_OVERLAY) => {
+                let _ = std::fs::remove_file(dest);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn checkpoint(&self, id: &str, image: &Path, compress: bool) -> Result<()> {
@@ -540,6 +602,37 @@ esac
         let err = runsc(&dir, "create").boot("sb1", dir.path()).unwrap_err();
         assert!(format!("{err:#}").contains("runsc create sb1"), "{err:#}");
         assert_eq!(calls(&dir), "create delete ");
+    }
+
+    #[test]
+    fn an_export_restores_pauses_exports_and_removes() {
+        let dir = TempDir::new().unwrap();
+        let dest = dir.path().join("export.tar");
+        runsc(&dir, "nothing")
+            .export_writes("sb1", dir.path(), dir.path(), &dest)
+            .unwrap();
+        assert_eq!(calls(&dir), "restore pause tar delete ");
+
+        // The sandbox is not left up when the export fails.
+        let failing = TempDir::new().unwrap();
+        let err = runsc(&failing, "tar")
+            .export_writes("sb1", failing.path(), failing.path(), &dest)
+            .unwrap_err();
+        assert_eq!(calls(&failing), "restore pause tar delete ", "{err:#}");
+    }
+
+    /// With `--overlay2=none` the writes are in the layer already, and runsc
+    /// refuses the export in these words (release-20261019.0).
+    #[test]
+    fn runsc_without_its_overlay_has_nothing_to_export() {
+        let dir = TempDir::new().unwrap();
+        let script = "#!/bin/sh\nshift 2\n[ \"$1\" != tar ] && exit 0\n: > \"$4\"\n\
+            echo 'serializing rootfs upper layer to tar: rootfs is not an overlayfs' >&2\nexit 1\n";
+        let dest = dir.path().join("export.tar");
+        runsc_script(&dir, script)
+            .export_writes("sb1", dir.path(), dir.path(), &dest)
+            .unwrap();
+        assert!(!dest.exists());
     }
 
     #[test]

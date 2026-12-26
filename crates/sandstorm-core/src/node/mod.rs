@@ -478,6 +478,7 @@ pub async fn serve(mut cfg: NodeConfig) -> Result<()> {
     net::install_rules(&cfg.runtime.net).context("installing the sandbox network rules")?;
 
     tags::clear_partial(&rt.tags_dir());
+    rt.clear_interrupted_exports();
     // Adoption, not reconciliation: whatever is already running here is
     // reported as observed and kept. Measured on bm, a kill -9 of the
     // control process cost 0 of 20 sandboxes this way.
