@@ -71,6 +71,39 @@ def _headers(sandbox_token: str | None = None) -> dict[str, str]:
     return h
 
 
+def _error_detail(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text.strip()
+    if isinstance(body, dict) and isinstance(body.get("error"), str):
+        return body["error"]
+    if isinstance(body, str):
+        return body
+    return ""
+
+
+def _raise_for_status(response: httpx.Response) -> None:
+    """Raise as httpx does, but keep the master's error message on it.
+
+    FastMCP shows a tool failure as str(exception), and httpx's
+    HTTPStatusError contains only the status line and URL. The API puts why
+    it refused in {"error": "..."}, so without that text an agent sees a
+    status and has to guess the cause.
+    """
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as error:
+        detail = _error_detail(error.response)
+        if not detail:
+            raise
+        first, newline, rest = str(error).partition("\n")
+        message = f"{first}: {detail}" + (newline + rest if newline else "")
+        raise httpx.HTTPStatusError(
+            message, request=error.request, response=error.response,
+        ) from error
+
+
 def _client(sandbox_token: str | None = None, timeout: float = HTTP_TIMEOUT) -> httpx.Client:
     return httpx.Client(
         base_url=SANDSTORM_URL,
@@ -111,7 +144,7 @@ def _wait_until_running(c: httpx.Client, sandbox_id: str, deadline: float) -> di
                 raise
             timeout_cause = exc
             break
-        r.raise_for_status()
+        _raise_for_status(r)
         if time.monotonic() >= deadline:
             break
         seen = r.json()
@@ -136,7 +169,7 @@ def list_templates() -> list[str]:
     """List the registered templates, which spawn_sandboxes can start from."""
     with _client() as c:
         r = c.get("/v1/templates")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -150,7 +183,7 @@ def list_snapshots() -> list[dict[str, Any]]:
     """
     with _client() as c:
         r = c.get("/v1/snapshots")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -163,7 +196,7 @@ def get_snapshot(tag: str) -> dict[str, Any]:
     """
     with _client() as c:
         r = c.get(f"/v1/snapshots/{quote(tag, safe='')}/info")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -172,7 +205,7 @@ def delete_snapshot(tag: str) -> dict[str, Any]:
     """Delete a snapshot tag. Refused with 409 while sandboxes are forked from it."""
     with _client() as c:
         r = c.delete(f"/v1/snapshots/{quote(tag, safe='')}")
-        r.raise_for_status()
+        _raise_for_status(r)
         return {"tag": tag, "deleted": True}
 
 
@@ -215,7 +248,7 @@ def spawn_sandboxes(
         body["memory_limit_mib"] = memory_limit_mib
     with _client() as c:
         r = c.post("/v1/sandboxes", json=body)
-        r.raise_for_status()
+        _raise_for_status(r)
         created = r.json()
         deadline = time.monotonic() + start_timeout_secs
         try:
@@ -240,7 +273,7 @@ def touch_sandbox(sandbox_id: str) -> dict[str, Any]:
     """
     with _client() as c:
         r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/touch")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -264,7 +297,7 @@ def branch_sandbox(sandbox_id: str, tag: str) -> dict[str, Any]:
     """
     with _client(timeout=BRANCH_TIMEOUT) as c:
         r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/branch", json={"tag": tag})
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -377,7 +410,7 @@ def wait_for_text(
                 if time.monotonic() < deadline:
                     raise
                 break
-            r.raise_for_status()
+            _raise_for_status(r)
             result = r.json()
             last_excerpt = result.get("stdout", "") or ""
             if time.monotonic() >= deadline:
@@ -401,7 +434,7 @@ def list_sandboxes() -> list[dict[str, Any]]:
     """List every sandbox, on whichever tier it is. Tokens are not included."""
     with _client() as c:
         r = c.get("/v1/sandboxes")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -410,7 +443,7 @@ def get_sandbox(sandbox_id: str) -> dict[str, Any]:
     """Fetch metadata about one sandbox by id. Its token is not included."""
     with _client() as c:
         r = c.get(f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -419,7 +452,7 @@ def kill_sandbox(sandbox_id: str) -> dict[str, Any]:
     """Delete one sandbox, on whichever tier it is."""
     with _client() as c:
         r = c.delete(f"/v1/sandboxes/{quote(sandbox_id, safe='')}")
-        r.raise_for_status()
+        _raise_for_status(r)
         return {"id": sandbox_id, "killed": True}
 
 
@@ -443,7 +476,7 @@ def exec_command(
     body = {"args": args, "timeout_secs": timeout_secs}
     with _client(sandbox_token, _command_timeout(timeout_secs)) as c:
         r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/exec", json=body)
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -467,7 +500,7 @@ def eval_code(
     body = {"code": code, "timeout_secs": timeout_secs}
     with _client(sandbox_token, _command_timeout(timeout_secs)) as c:
         r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/eval", json=body)
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
@@ -483,7 +516,7 @@ def ping_sandbox(sandbox_id: str, sandbox_token: str | None = None) -> dict[str,
     """
     with _client(sandbox_token) as c:
         r = c.post(f"/v1/sandboxes/{quote(sandbox_id, safe='')}/ping")
-        r.raise_for_status()
+        _raise_for_status(r)
         return r.json()
 
 
