@@ -6,6 +6,7 @@ creating a sandbox before any node has started it, and refusing exec, eval
 and ping without that sandbox's token.
 """
 import json
+import http.client
 import re
 import socket
 import threading
@@ -351,6 +352,25 @@ def test_a_failed_cleanup_keeps_the_start_error(master, controller, monkeypatch)
     monkeypatch.setattr(controller, "kill_sandbox", refuse)
     with pytest.raises(RuntimeError, match="did not start"):
         Sandbox("py", start_timeout=0.1, controller=controller)
+
+
+@pytest.mark.parametrize(
+    "cleanup_error",
+    [json.JSONDecodeError("Expecting value", "not json", 0), http.client.IncompleteRead(b"")],
+    ids=["non-json-delete-response", "truncated-delete-response"],
+)
+def test_a_broken_cleanup_response_keeps_the_start_error(
+    master, controller, monkeypatch, cleanup_error
+):
+    master.reports_until_running = None
+
+    def refuse(_id):
+        raise cleanup_error
+
+    monkeypatch.setattr(controller, "kill_sandbox", refuse)
+    with pytest.raises(RuntimeError, match="did not start") as error:
+        Sandbox("py", start_timeout=0.1, controller=controller)
+    assert error.value is not cleanup_error
 
 
 # ---- the sandbox's token ----------------------------------------------------
