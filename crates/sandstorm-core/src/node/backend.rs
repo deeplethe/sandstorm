@@ -304,6 +304,9 @@ impl Backend for Runsc {
     }
 
     fn restore(&self, id: &str, bundle: &Path, image: &Path) -> Result<()> {
+        // The image is restored into the sandbox's root, and that is a
+        // mount a restarted node does not have.
+        bundle::ensure_mounted(bundle)?;
         self.spawn(
             id,
             &[
