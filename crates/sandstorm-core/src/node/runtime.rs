@@ -1349,14 +1349,45 @@ impl Runtime {
     /// either a whole image or absent, and a failed or timed-out checkpoint
     /// never reads as a snapshot or a tag.
     fn checkpoint_into(&self, id: &str, dest: &Path, compress: bool) -> Result<()> {
+        self.checkpoint_into_with(id, dest, compress, false)
+            .map(drop)
+    }
+
+    /// With `keep_running` the checkpoint itself does not give the sandbox
+    /// up. Where the engine can leave it running, it is frozen as soon as
+    /// the image is taken and thawed again if any step here fails, so a
+    /// failed save leaves it as it was. True when it is held frozen on
+    /// return: the caller stops it.
+    fn checkpoint_into_with(
+        &self,
+        id: &str,
+        dest: &Path,
+        compress: bool,
+        keep_running: bool,
+    ) -> Result<bool> {
         let attempt = clear_attempts(dest)?.join(format!(
             "{}{}",
             attempt_prefix(dest),
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir(&attempt)?;
+        let mut held = false;
         let done = (|| {
-            self.engine.checkpoint(id, &attempt, compress)?;
+            if keep_running {
+                if self
+                    .engine
+                    .checkpoint_keep_running(id, &attempt, compress)?
+                {
+                    // The image is taken and the sandbox runs again. Hold
+                    // it still while the image is checked, so that what it
+                    // does from here on is not lost with it if the image
+                    // is good. Best effort: one that could not be frozen
+                    // is still stopped by the caller, only later.
+                    held = self.freeze(id, true).is_ok();
+                }
+            } else {
+                self.engine.checkpoint(id, &attempt, compress)?;
+            }
             self.engine
                 .validate(&attempt)
                 .context("the checkpoint wrote an incomplete image")?;
@@ -1369,8 +1400,35 @@ impl Runtime {
             if let Err(e) = std::fs::remove_dir_all(&attempt) {
                 tracing::warn!(%id, path = %attempt.display(), error = %e, "could not remove a failed checkpoint attempt");
             }
+            if held {
+                // The save failed and the sandbox is whole: let it run on.
+                let _ = self.freeze(id, false);
+            }
         }
-        done
+        done.map(|()| held)
+    }
+
+    /// Kill a sandbox that is held frozen, without letting it run again:
+    /// `cgroup.kill` reaches frozen tasks. Best effort. Where the kernel
+    /// has no such file (before Linux 5.14) nothing happens here, and the
+    /// thaw and `remove` that follow stop the sandbox a few milliseconds
+    /// later.
+    fn kill_held(&self, id: &str) {
+        let cg = self.cgroup_path(id);
+        if std::fs::write(cg.join("cgroup.kill"), "1").is_err() {
+            return;
+        }
+        // The kill is asynchronous; wait for the cgroup to empty.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            let empty = std::fs::read_to_string(cg.join("cgroup.procs"))
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(true);
+            if empty {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// The image and every attempt at one.
@@ -1389,10 +1447,23 @@ impl Runtime {
             std::fs::remove_dir_all(&dir)
                 .with_context(|| format!("clearing the stale image at {}", dir.display()))?;
         }
-        self.checkpoint_into(id, &dir, self.cfg.compress_snapshots)
+        // A move, not a copy: the sandbox is given up for this image, so it
+        // must outlive a save that fails. It is stopped only once the image
+        // is whole, sealed and published. On an error it runs on and the
+        // caller sees the error.
+        let held = self
+            .checkpoint_into_with(id, &dir, self.cfg.compress_snapshots, true)
             .with_context(|| format!("checkpointing {id}"))?;
-        // The process is gone; the writable layer stays, which is why
+        // Now the process goes; the writable layer stays, which is why
         // Snapshot frees memory but not disk.
+        if held {
+            // Frozen since just after the image was taken. Killed before
+            // the thaw, so that it does not run again: nothing it did now
+            // would be in the image. Thawed all the same, since the engine
+            // cannot stop a frozen task set cleanly.
+            self.kill_held(id);
+            let _ = self.freeze(id, false);
+        }
         self.engine.remove(id);
         self.release_net(id);
         tracing::info!(%id, "checkpointed");
@@ -2099,6 +2170,13 @@ mod backend_tests {
             self.log(format!("checkpoint {id} {compress}"));
             Ok(())
         }
+        fn checkpoint_keep_running(&self, id: &str, image: &Path, compress: bool) -> Result<bool> {
+            if !self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(image.join("checkpoint.img"), b"pages")?;
+            }
+            self.log(format!("checkpoint-keep-running {id} {compress}"));
+            Ok(true)
+        }
         fn validate(&self, image: &Path) -> Result<()> {
             if !image.join("checkpoint.img").is_file() {
                 bail!("no checkpoint.img");
@@ -2383,7 +2461,9 @@ mod backend_tests {
         let (rec, rt) = rec_rt(dir.path());
         rec.1.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(rt.checkpoint("sb1").is_err());
-        assert_eq!(*rec.0.lock(), ["checkpoint sb1 false"]);
+        // The engine was asked to leave the sandbox running, and nothing
+        // removed it.
+        assert_eq!(*rec.0.lock(), ["checkpoint-keep-running sb1 false"]);
         let snapshots = dir.path().join("snapshots");
         assert_eq!(std::fs::read_dir(&snapshots).unwrap().count(), 0);
         assert!(!rt.has_snapshot("sb1"));
@@ -2398,6 +2478,16 @@ mod backend_tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, ["sb1"]);
+        // The sandbox is given up only for a whole image: it is removed
+        // once, after the attempt that went through.
+        assert_eq!(
+            *rec.0.lock(),
+            [
+                "checkpoint-keep-running sb1 false",
+                "checkpoint-keep-running sb1 false",
+                "remove sb1"
+            ]
+        );
     }
 
     /// A sealed image whose files have changed since is not one this node

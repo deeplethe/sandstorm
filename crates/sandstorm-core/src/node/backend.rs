@@ -67,6 +67,15 @@ pub trait Backend: Send + Sync + 'static {
     /// Write a running sandbox's state into `image`, an existing directory.
     /// The sandbox is stopped afterwards; `remove` is still needed.
     fn checkpoint(&self, id: &str, image: &Path, compress: bool) -> Result<()>;
+    /// As `checkpoint`, for a caller that is about to give the sandbox up
+    /// for the image (the snapshot tier). True when the sandbox still runs
+    /// afterwards. It then also still runs when the checkpoint failed, so a
+    /// failed checkpoint costs nothing, and the caller stops it once the
+    /// image is whole. False when the engine stopped it, as `checkpoint`
+    /// does: an engine that cannot leave it running falls back to that.
+    fn checkpoint_keep_running(&self, id: &str, image: &Path, compress: bool) -> Result<bool> {
+        self.checkpoint(id, image, compress).map(|()| false)
+    }
     /// Whether `image` looks like a whole checkpoint of this engine's, from
     /// its files alone. `observe` relies on it, so no subprocess and nothing
     /// slow; it is a layout check, and restore stays the final word.
@@ -132,6 +141,30 @@ pub struct Runsc {
 }
 
 impl Runsc {
+    /// `runsc checkpoint`. Without `leave_running` runsc stops the container
+    /// when the checkpoint ends, and also when it fails; with it the
+    /// container runs on in both cases.
+    fn checkpoint_with(
+        &self,
+        id: &str,
+        image: &Path,
+        compress: bool,
+        leave_running: bool,
+    ) -> Result<()> {
+        let image_path = format!("--image-path={}", image.display());
+        // Restore reads the compression from the image, so images written
+        // either way restore the same and a node can change its mind.
+        let mut args = vec!["checkpoint", image_path.as_str()];
+        if leave_running {
+            args.push("--leave-running");
+        }
+        if compress {
+            args.push("--compression=flate-best-speed");
+        }
+        args.push(id);
+        self.run(&args, RUNSC_SNAPSHOT_TIMEOUT).map(drop)
+    }
+
     /// For runsc commands that leave a long-lived process behind: create,
     /// start, restore.
     ///
@@ -319,15 +352,12 @@ impl Backend for Runsc {
     }
 
     fn checkpoint(&self, id: &str, image: &Path, compress: bool) -> Result<()> {
-        let image_path = format!("--image-path={}", image.display());
-        // Restore reads the compression from the image, so images written
-        // either way restore the same and a node can change its mind.
-        let mut args = vec!["checkpoint", image_path.as_str()];
-        if compress {
-            args.push("--compression=flate-best-speed");
-        }
-        args.push(id);
-        self.run(&args, RUNSC_SNAPSHOT_TIMEOUT).map(drop)
+        self.checkpoint_with(id, image, compress, false)
+    }
+
+    fn checkpoint_keep_running(&self, id: &str, image: &Path, compress: bool) -> Result<bool> {
+        self.checkpoint_with(id, image, compress, true)
+            .map(|()| true)
     }
 
     /// `checkpoint.img` opens with the statefile header: "gVisorSF", then
