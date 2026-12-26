@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Sequence, Union
 from urllib.error import URLError
 
-from .controller import Controller, ControllerError
+from .controller import Controller
 
 #: The master stops retrying a sandbox that has failed to start this many
 #: times (``MAX_FAILURES`` in ``master/api.rs``), so waiting longer is futile.
@@ -312,8 +312,13 @@ class Sandbox:
         ) from timeout_error
 
     def _discard(self) -> None:
-        """Remove a sandbox that never came up, keeping the original error."""
+        """Remove a sandbox that never came up, keeping the original error.
+
+        Cleanup can fail in ways other than a refused request -- a proxy
+        answering a DELETE with a non-JSON body, or a truncated response --
+        and none of those may replace why the sandbox did not start.
+        """
         try:
             self.kill()
-        except (ControllerError, OSError):
+        except Exception:
             pass
