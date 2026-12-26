@@ -326,6 +326,156 @@ pub fn teardown(cfg: &RuntimeConfig, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where detach finds what the engine exported of a sandbox's writes
+/// (`Backend::export_writes`): beside the image it was taken from, under a
+/// dot name like a backend's own caches there. So it is never taken for
+/// part of the image, it goes when the image goes, and one that is there
+/// was taken from the image it is beside. Empty when the engine had nothing
+/// to export.
+pub(super) fn export_path(cfg: &RuntimeConfig, id: &str) -> PathBuf {
+    cfg.work_dir.join("snapshots").join(id).join(".export.tar")
+}
+
+/// Present for as long as the engine may have `id` up for an export, so a
+/// node that died in between can tell (`Runtime::clear_interrupted_exports`).
+pub(super) fn export_pending(cfg: &RuntimeConfig, id: &str) -> PathBuf {
+    cfg.work_dir.join("layers").join(id).join("export.pending")
+}
+
+/// The directory detach archives for `id` when the engine exported writes
+/// its layer did not hold, and `None` when it exported none.
+///
+/// The export has the form of an overlay's upper directory, which is what
+/// the layer is. Measured with runsc release-20261019.0: unpacked with the
+/// flags below as the upper of a host overlay, a container on it saw every
+/// change (10 of 10), deleted and remade directories included (2 of 2). So
+/// it is unpacked beside the layer and laid over a copy of the layer. The
+/// copy is hard links and the layer is not touched: a detach that fails
+/// after this leaves a sandbox that still restores from its image.
+pub(super) fn staged_layer(cfg: &RuntimeConfig, id: &str) -> Result<Option<PathBuf>> {
+    let export = export_path(cfg, id);
+    if !std::fs::metadata(&export).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Ok(None);
+    }
+    let layer = cfg.work_dir.join("layers").join(id);
+    let (stage, fresh) = (layer.join("stage"), layer.join("export"));
+    drop_staged(cfg, id);
+    let copied = Exec::new("cp")
+        .arg("-al")
+        .arg(layer.join("upper"))
+        .arg(&stage)
+        .status()
+        .context("copying the layer")?;
+    if !copied.success() {
+        bail!("copying the layer of {id} failed with {copied}");
+    }
+    std::fs::create_dir(&fresh).with_context(|| format!("creating {}", fresh.display()))?;
+    let unpacked = Exec::new("tar")
+        .args([
+            "--xattrs",
+            "--xattrs-include=trusted.overlay.*",
+            "--xattrs-include=user.overlay.*",
+            "-C",
+        ])
+        .arg(&fresh)
+        .arg("-xf")
+        .arg(&export)
+        .status()
+        .context("unpacking the export")?;
+    if !unpacked.success() {
+        bail!("unpacking {} failed with {unpacked}", export.display());
+    }
+    lay_over(&fresh, &stage)?;
+    std::fs::remove_dir_all(&fresh).ok();
+    Ok(Some(stage))
+}
+
+/// Remove what `staged_layer` made, after a detach that did not finish.
+pub(super) fn drop_staged(cfg: &RuntimeConfig, id: &str) {
+    let layer = cfg.work_dir.join("layers").join(id);
+    for made in ["stage", "export"] {
+        std::fs::remove_dir_all(layer.join(made)).ok();
+    }
+}
+
+/// Lay `newer`, an overlay upper directory, over `older`, another, the way
+/// overlayfs shows a layer on top of one: an entry replaces what is there,
+/// except that a directory which is not opaque is merged into a directory,
+/// and is then the newer one in owner, mode and time. A directory that
+/// replaces something else is made opaque, as overlayfs makes it, so that
+/// what a whiteout hid stays hidden. Entries are moved, not copied: both
+/// directories are in one layer directory.
+fn lay_over(newer: &Path, older: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // Read first: moving its entries out changes the directory's time.
+    let meta =
+        std::fs::symlink_metadata(newer).with_context(|| format!("reading {}", newer.display()))?;
+    let entries =
+        std::fs::read_dir(newer).with_context(|| format!("reading {}", newer.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let (from, to) = (entry.path(), older.join(entry.file_name()));
+        let is_dir = entry.file_type()?.is_dir();
+        let there = std::fs::symlink_metadata(&to).ok();
+        let onto_dir = there.as_ref().is_some_and(|m| m.is_dir());
+        if is_dir && onto_dir && !is_opaque(&from) {
+            lay_over(&from, &to)?;
+            continue;
+        }
+        let cleared = match &there {
+            Some(_) if onto_dir => std::fs::remove_dir_all(&to),
+            Some(_) => std::fs::remove_file(&to),
+            None => Ok(()),
+        };
+        cleared.with_context(|| format!("replacing {}", to.display()))?;
+        std::fs::rename(&from, &to)
+            .with_context(|| format!("moving {} into the layer", from.display()))?;
+        if is_dir && there.is_some() && !onto_dir {
+            set_opaque(&to)?;
+        }
+    }
+    // Applied last: every entry moved in changed the older one's time.
+    std::os::unix::fs::chown(older, Some(meta.uid()), Some(meta.gid()))
+        .and_then(|()| std::fs::set_permissions(older, meta.permissions()))
+        .and_then(|()| std::fs::File::open(older)?.set_modified(meta.modified()?))
+        .with_context(|| format!("updating {}", older.display()))
+}
+
+const OPAQUE: [&str; 2] = ["trusted.overlay.opaque", "user.overlay.opaque"];
+
+fn c_path(path: &Path) -> Result<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("{} has a NUL in it", path.display()))
+}
+
+/// Whether overlayfs would hide what is under `dir` in the layers below.
+fn is_opaque(dir: &Path) -> bool {
+    let Ok(path) = c_path(dir) else {
+        return false;
+    };
+    OPAQUE.iter().any(|name| {
+        let name = std::ffi::CString::new(*name).expect("no NUL in the name");
+        let mut value = [0u8; 1];
+        // SAFETY: two C strings, and one byte to write the value to.
+        let n =
+            unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), 1) };
+        n == 1 && value[0] == b'y'
+    })
+}
+
+fn set_opaque(dir: &Path) -> Result<()> {
+    let path = c_path(dir)?;
+    let name = std::ffi::CString::new(OPAQUE[0]).expect("no NUL in the name");
+    // SAFETY: two C strings and a one-byte value.
+    let rc = unsafe { libc::lsetxattr(path.as_ptr(), name.as_ptr(), b"y".as_ptr().cast(), 1, 0) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("marking {} opaque", dir.display()));
+    }
+    Ok(())
+}
+
 pub(super) fn unpack_into(archive: &Path, dest: &Path) -> Result<()> {
     let status = Exec::new("sh")
         .arg("-c")
@@ -496,6 +646,99 @@ fn oci_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tree(root: &Path, files: &[(&str, &str)]) {
+        for (name, content) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+    }
+
+    fn text(path: PathBuf) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn a_newer_layer_is_laid_over_an_older_one() {
+        let td = tempfile::TempDir::new().unwrap();
+        let (older, newer) = (td.path().join("older"), td.path().join("newer"));
+        tree(
+            &older,
+            &[
+                ("keep", "old"),
+                ("dir/keep", "old"),
+                ("dir/change", "old"),
+                ("gone/inside", "old"),
+            ],
+        );
+        tree(
+            &newer,
+            &[
+                ("dir/change", "new"),
+                ("dir/added", "new"),
+                ("gone", "a file now"),
+            ],
+        );
+        let then = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let dir = std::fs::File::open(newer.join("dir")).unwrap();
+        dir.set_modified(then).unwrap();
+        lay_over(&newer, &older).unwrap();
+        let merged = std::fs::metadata(older.join("dir")).unwrap();
+        assert_eq!(merged.modified().unwrap(), then);
+        assert_eq!(text(older.join("keep")), "old");
+        assert_eq!(text(older.join("dir/keep")), "old");
+        assert_eq!(text(older.join("dir/change")), "new");
+        assert_eq!(text(older.join("dir/added")), "new");
+        assert_eq!(text(older.join("gone")), "a file now");
+    }
+
+    /// The three cases that need a whiteout or an opaque mark: a deletion
+    /// replaces a directory, a remade directory hides what the older one
+    /// held, and a directory over a deletion is made opaque.
+    #[test]
+    #[ignore = "requires mknod and trusted xattrs (CAP_MKNOD, CAP_SYS_ADMIN); run explicitly as root"]
+    fn deletions_and_remade_directories_are_laid_over_as_overlayfs_would() {
+        use std::os::unix::fs::FileTypeExt;
+        let td = tempfile::TempDir::new().unwrap();
+        let (older, newer) = (td.path().join("older"), td.path().join("newer"));
+        tree(&older, &[("deleted/inside", "old"), ("remade/old", "old")]);
+        tree(&newer, &[("remade/new", "new"), ("back/new", "new")]);
+        let whiteout = |path: PathBuf| {
+            let path = c_path(&path).unwrap();
+            // SAFETY: a C string; a 0,0 character device is overlayfs's whiteout.
+            assert_eq!(unsafe { libc::mknod(path.as_ptr(), libc::S_IFCHR, 0) }, 0);
+        };
+        whiteout(newer.join("deleted"));
+        whiteout(older.join("back"));
+        set_opaque(&newer.join("remade")).unwrap();
+
+        lay_over(&newer, &older).unwrap();
+        assert!(std::fs::symlink_metadata(older.join("deleted"))
+            .unwrap()
+            .file_type()
+            .is_char_device());
+        assert!(!older.join("remade/old").exists());
+        assert_eq!(text(older.join("remade/new")), "new");
+        assert!(is_opaque(&older.join("remade")));
+        assert_eq!(text(older.join("back/new")), "new");
+        assert!(is_opaque(&older.join("back")));
+    }
+
+    #[test]
+    fn there_is_no_staged_layer_without_an_export() {
+        let td = tempfile::TempDir::new().unwrap();
+        let cfg = RuntimeConfig {
+            work_dir: td.path().to_path_buf(),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(td.path().join("layers/sb1/upper")).unwrap();
+        assert!(staged_layer(&cfg, "sb1").unwrap().is_none());
+        // Nor with one that says the engine had nothing.
+        std::fs::create_dir_all(td.path().join("snapshots/sb1")).unwrap();
+        std::fs::write(export_path(&cfg, "sb1"), []).unwrap();
+        assert!(staged_layer(&cfg, "sb1").unwrap().is_none());
+    }
 
     fn spec() -> TemplateSpec {
         TemplateSpec {

@@ -34,6 +34,26 @@ impl Fixture {
         std::fs::write(work.join("snapshots/sb1/checkpoint"), b"snapshot").unwrap();
     }
 
+    /// What an engine's `export_writes` leaves for detach: a tar of `files`.
+    fn export(&self, files: &[(&str, &str)]) {
+        let source = self.dir.path().join("exported");
+        for (name, content) in files {
+            let path = source.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let tar = super::super::bundle::export_path(&self.runtime.cfg, "sb1");
+        let status = Exec::new("tar")
+            .arg("-C")
+            .arg(&source)
+            .arg("-cf")
+            .arg(&tar)
+            .arg(".")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
     fn assert_source_preserved(&self) {
         let work = &self.runtime.cfg.work_dir;
         assert_eq!(
@@ -191,6 +211,52 @@ fn successful_detach_restores_all_contents_and_cleans_local_data() {
         std::fs::read(restored.join("other")).unwrap(),
         b"second file"
     );
+}
+
+/// What the engine held of a sandbox's writes is archived with its layer,
+/// and wins where both have an entry.
+#[test]
+fn an_export_is_archived_over_the_layer() {
+    let fixture = Fixture::new();
+    fixture.export(&[("other", "newer"), ("added/file", "from the engine")]);
+    fixture.runtime.detach("sb1").unwrap();
+    let restored = fixture.dir.path().join("restored");
+    std::fs::create_dir(&restored).unwrap();
+    super::super::bundle::unpack_into(&fixture.runtime.archive_path("sb1"), &restored).unwrap();
+    assert_eq!(
+        std::fs::read(restored.join("nested/it's data")).unwrap(),
+        b"\0complete\xff"
+    );
+    assert_eq!(std::fs::read(restored.join("other")).unwrap(), b"newer");
+    assert_eq!(
+        std::fs::read(restored.join("added/file")).unwrap(),
+        b"from the engine"
+    );
+}
+
+/// The export is laid over a copy, so a detach that fails leaves the layer
+/// as the image expects it.
+#[test]
+fn a_failed_detach_with_an_export_leaves_the_layer_as_it_was() {
+    let fixture = Fixture::new();
+    fixture.export(&[("other", "newer")]);
+    assert!(fixture
+        .runtime
+        .detach_with_commands(
+            "sb1",
+            &mut shell("printf partial; exit 2"),
+            &mut Exec::new("zstd"),
+        )
+        .is_err());
+    fixture.assert_source_preserved();
+    let work = &fixture.runtime.cfg.work_dir;
+    assert_eq!(
+        std::fs::read(work.join("layers/sb1/upper/other")).unwrap(),
+        b"second file"
+    );
+    assert!(!work.join("layers/sb1/stage").exists());
+    // And the export for the next try, which cannot take it again.
+    assert!(super::super::bundle::export_path(&fixture.runtime.cfg, "sb1").is_file());
 }
 
 fn set_overlay_attribute(path: &Path, name: &str) {

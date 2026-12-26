@@ -1277,6 +1277,7 @@ impl Runtime {
             (Tier::Hot, Tier::Snapshot) => self.checkpoint(id),
             (Tier::Snapshot, Tier::Hot) => self.restore(id),
             (Tier::Snapshot, Tier::Detached) => {
+                self.export_writes(id)?;
                 self.detach(id)?;
                 self.egress.clear(id)
             }
@@ -1499,6 +1500,77 @@ impl Runtime {
         }
     }
 
+    /// Fetch what `id` wrote that its layer does not hold, for the detach
+    /// that follows to archive with the layer. Detached keeps the files and
+    /// drops the memory, so nothing a sandbox wrote may exist only in its
+    /// image when the image goes.
+    fn export_writes(&self, id: &str) -> Result<()> {
+        if !self.engine.writes_outside_layer() {
+            return Ok(());
+        }
+        // Taken already: a detach that failed after its export is being
+        // tried again. It is not taken twice, and could not be once the
+        // layer is unmounted. It is this image's, being beside it.
+        let dest = bundle::export_path(&self.cfg, id);
+        if dest.is_file() {
+            return Ok(());
+        }
+        let partial = dest.with_file_name(".export.partial");
+        let bundle = self.cfg.work_dir.join("bundles").join(id);
+        let image = self.cfg.work_dir.join("snapshots").join(id);
+        // The engine may bring the sandbox up to ask it. Marked for that
+        // long, so a node that dies in between knows the sandbox it finds
+        // is not one that was running (`clear_interrupted_exports`).
+        let pending = bundle::export_pending(&self.cfg, id);
+        std::fs::write(&pending, "").with_context(|| format!("marking the export of {id}"))?;
+        // It has its network for that long too, and is refused connections:
+        // it is not serving. Releasing the network drops both again, as
+        // after a checkpoint.
+        let exported = self.ensure_net(id).and_then(|()| {
+            self.refuse_connections(id);
+            self.engine.export_writes(id, &bundle, &image, &partial)
+        });
+        self.release_net(id);
+        // Whole, or not there. An engine with nothing to export wrote no
+        // file, and an empty one records that it was asked.
+        let kept = exported.and_then(|()| {
+            if !partial.exists() {
+                std::fs::write(&partial, [])?;
+            }
+            std::fs::rename(&partial, &dest).context("keeping the export")
+        });
+        let _ = std::fs::remove_file(&pending);
+        if kept.is_err() {
+            let _ = std::fs::remove_file(&partial);
+        }
+        kept.with_context(|| format!("exporting what {id} wrote"))
+    }
+
+    /// Remove what a node that died during an export left behind: the
+    /// sandbox, brought up by the engine to be asked for its writes, and
+    /// paused. It is not the sandbox running, and nothing would resume it.
+    /// Its image was only read, so with the leftover gone it is a snapshot
+    /// again. Called when the node starts, before it looks at what it holds.
+    pub fn clear_interrupted_exports(&self) {
+        let Ok(layers) = std::fs::read_dir(self.cfg.work_dir.join("layers")) else {
+            return;
+        };
+        for layer in layers.flatten() {
+            let id = layer.file_name().to_string_lossy().into_owned();
+            let pending = bundle::export_pending(&self.cfg, &id);
+            if !pending.exists() {
+                continue;
+            }
+            tracing::warn!(%id, "removing a sandbox left up by an interrupted export");
+            self.engine.remove(&id);
+            self.release_net(&id);
+            let export = bundle::export_path(&self.cfg, &id);
+            let _ = std::fs::remove_file(export.with_file_name(".export.partial"));
+            let _ = std::fs::remove_file(&export);
+            let _ = std::fs::remove_file(&pending);
+        }
+    }
+
     /// Everything local goes into one archive on the volume. Measured on bm
     /// with 30k files: one tar+zstd round trip is 16.1 s against 57 s for
     /// per-file copies onto the volume, because the volume pays per file.
@@ -1513,8 +1585,16 @@ impl Runtime {
         self.engine.unmount(&self.cfg, id)?;
 
         // Only what this sandbox wrote: the template under it would be the
-        // same bytes for every sandbox on the node.
-        let layer = self.engine.layer(&self.cfg, id);
+        // same bytes for every sandbox on the node. Where the engine exported
+        // writes the layer did not hold, they are laid over a hard-linked
+        // copy of the layer and the copy is archived, so the layer itself is
+        // as it was if this fails.
+        let staged = bundle::staged_layer(&self.cfg, id)
+            .with_context(|| format!("laying what {id} wrote over its layer"))?;
+        let layer = match &staged {
+            Some(stage) => stage.clone(),
+            None => self.engine.layer(&self.cfg, id),
+        };
         let arc_dir = self.cfg.volume_root.join(id).join("_archive");
         std::fs::create_dir_all(&arc_dir)?;
         let arc = arc_dir.join("layer.tar.zst");
@@ -1590,6 +1670,7 @@ impl Runtime {
         })();
         drop(output);
         if let Err(error) = archived {
+            bundle::drop_staged(&self.cfg, id);
             std::fs::remove_file(&temporary).context(format!(
                 "removing failed temporary archive after: {error:#}"
             ))?;
@@ -2045,6 +2126,8 @@ mod backend_tests {
         Mutex<Vec<String>>,
         std::sync::atomic::AtomicBool,
         std::sync::atomic::AtomicBool,
+        /// Set: it keeps a sandbox's writes itself, as runsc does.
+        std::sync::atomic::AtomicBool,
     );
 
     impl Recorder {
@@ -2102,6 +2185,20 @@ mod backend_tests {
         fn validate(&self, image: &Path) -> Result<()> {
             if !image.join("checkpoint.img").is_file() {
                 bail!("no checkpoint.img");
+            }
+            Ok(())
+        }
+        fn writes_outside_layer(&self) -> bool {
+            self.3.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn export_writes(&self, id: &str, _: &Path, _: &Path, dest: &Path) -> Result<()> {
+            self.log(format!("export {id}"));
+            // With `.1` set it has nothing to export, and writes no file.
+            if !self.1.load(std::sync::atomic::Ordering::Relaxed) {
+                std::fs::write(dest, b"tar")?;
+            }
+            if self.2.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                bail!("injected export failure");
             }
             Ok(())
         }
@@ -2322,6 +2419,68 @@ mod backend_tests {
         );
         // A tag that exists is never overwritten.
         assert!(rt.branch("sb1", "t1").is_err());
+    }
+
+    /// Only an engine that keeps a sandbox's writes itself is asked for
+    /// them, once for an image, and an export that failed is not left for
+    /// detach to archive.
+    #[test]
+    fn detach_asks_the_engine_for_writes_its_layer_does_not_hold() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        for made in ["layers/sb1", "snapshots/sb1"] {
+            std::fs::create_dir_all(dir.path().join(made)).unwrap();
+        }
+        let export = bundle::export_path(&rt.cfg, "sb1");
+
+        rt.export_writes("sb1").unwrap();
+        assert!(rec.0.lock().is_empty());
+
+        rec.3.store(true, Relaxed);
+        rt.export_writes("sb1").unwrap();
+        assert_eq!(std::fs::read(&export).unwrap(), b"tar");
+        // A detach tried again finds the export beside the image.
+        rt.export_writes("sb1").unwrap();
+        assert_eq!(*rec.0.lock(), ["export sb1"]);
+
+        std::fs::remove_file(&export).unwrap();
+        rec.2.store(true, Relaxed);
+        let error = rt.export_writes("sb1").unwrap_err();
+        assert!(format!("{error:#}").contains("injected export failure"));
+        assert_eq!(
+            std::fs::read_dir(export.parent().unwrap()).unwrap().count(),
+            0
+        );
+        assert!(!bundle::export_pending(&rt.cfg, "sb1").exists());
+
+        // Nothing to export is remembered too, as an empty export.
+        rec.1.store(true, Relaxed);
+        rt.export_writes("sb1").unwrap();
+        assert_eq!(std::fs::read(&export).unwrap(), b"");
+    }
+
+    /// A node that died during an export finds the sandbox the engine had
+    /// brought up for it. It is removed, and only where an export is marked.
+    #[test]
+    fn a_sandbox_left_up_by_an_interrupted_export_is_removed_at_start() {
+        let dir = TempDir::new().unwrap();
+        let (rec, rt) = rec_rt(dir.path());
+        for id in ["sb1", "sb2"] {
+            std::fs::create_dir_all(dir.path().join("layers").join(id)).unwrap();
+            std::fs::create_dir_all(dir.path().join("snapshots").join(id)).unwrap();
+        }
+        let pending = bundle::export_pending(&rt.cfg, "sb1");
+        let partial = bundle::export_path(&rt.cfg, "sb1").with_file_name(".export.partial");
+        std::fs::write(&pending, "").unwrap();
+        std::fs::write(&partial, b"half a tar").unwrap();
+
+        rt.clear_interrupted_exports();
+        assert_eq!(*rec.0.lock(), ["remove sb1"]);
+        assert!(!pending.exists());
+        assert!(!partial.exists());
+        rt.clear_interrupted_exports();
+        assert_eq!(rec.0.lock().len(), 1);
     }
 
     #[test]
